@@ -64,4 +64,15 @@ tools/build.sh          one-shot offline APK build
 
 ## License
 
-No license has been chosen yet. Until one is added, the code is all rights reserved.
+ShareBridge is free software: you can redistribute it and/or modify it under
+the terms of the **GNU General Public License, version 3 or later** (GPL-3.0-or-later),
+as published by the Free Software Foundation.
+
+This program is distributed in the hope that it will be useful, but **without
+any warranty**; without even the implied warranty of merchantability or fitness
+for a particular purpose. See the [GNU General Public License](LICENSE) for
+more details.
+
+Because ShareBridge links against Android platform classes, it is distributed
+under GPL-3.0 with the usual Android app conventions. If you ship a modified
+version, you must make the corresponding source available under the same terms.
