@@ -1,0 +1,13 @@
+## Scope and visitor mode
+Android phone-to-phone local file transfer. Operate surface: make the existing fast-transfer mental model easier to discover, start, and monitor.
+
+## Audience and task
+A person sends selected files from one Android phone to another. The first screen must make Send and Receive immediately obvious, explain the active connection path without jargon, request only the system permissions needed at the moment, show the receiving user's peer/file confirmation, and make transfer progress and verification legible. Success is a file received to the user-chosen destination, verified, with clear completion or recovery instructions. Constraints: native Android conventions, accessible touch targets and text scaling; no cloud path in MVP; do not imply compatibility with Scene unless tested and authorized. Build path is code-led because this is a native working screen.
+
+## Direction contract
+THESIS: The product is a front door to fast transfer: one unmistakable Send/Receive choice, then only the next required decision. It refuses a technical control-panel full of Wi-Fi knobs.
+OWN-WORLD: Use a composed full-color Android Material 3 scheme: a deep cobalt/indigo shell surface for the top identity band, clean cool neutral work surface below, and a precise electric-lime accent reserved for transfer activity and verified completion. System type scale and Material controls keep the app native. The signature move is a single thin transfer path that fills progressively from sender to receiver while the same value is stated in text.
+STORY: Open the app; pick Send or Receive; use the local connection path available; confirm the peer and incoming items; watch throughput/progress; finish with an explicit verification result and destination.
+FIRST VIEWPORT: Edge-to-edge top app bar with ShareBridge name and a concise network-ready status; below it, a compact prominent transfer-path row (this phone → nearby phone) followed by two large equal-weight native action rows, Send files and Receive files. Keep recent transfers as a small readable list below the first action area, not a stack of decorative cards. Active sessions replace the choice area with peer, aggregate bytes, live speed, linear progress and one clear cancel action. The receiver confirmation shows sender identity, item count, total bytes, destination selector, and Accept/Decline.
+FORM: Native working-screen structure, first and only surfaced direction; seed: none (unavailable).
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance

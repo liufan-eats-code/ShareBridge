@@ -1,0 +1,234 @@
+package com.sharebridge.app;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
+
+/** Small helpers: formatting, path escaping, hashing, addresses. */
+public final class Fmt {
+    private Fmt() {}
+
+    public static String bytes(long b) {
+        if (b < 1024) return b + " B";
+        double v = b;
+        String[] u = {"KB", "MB", "GB", "TB"};
+        int i = -1;
+        while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+        if (v >= 100) return String.format(Locale.US, "%.0f %s", v, u[i]);
+        if (v >= 10) return String.format(Locale.US, "%.1f %s", v, u[i]);
+        return String.format(Locale.US, "%.2f %s", v, u[i]);
+    }
+
+    public static String speed(double bytesPerSec) {
+        if (bytesPerSec < 1) return "0 B/s";
+        return bytes(bytesPerSec <= 0 ? 0 : (long) bytesPerSec) + "/s";
+    }
+
+    public static String pct(long done, long total) {
+        if (total <= 0) return "0%";
+        int p = (int) Math.min(100, done * 100 / total);
+        return p + "%";
+    }
+
+    public static String duration(long ms) {
+        long s = Math.max(0, ms / 1000);
+        if (s < 60) return s + " 秒";
+        long m = s / 60, r = s % 60;
+        return m + " 分 " + r + " 秒";
+    }
+
+    public static String escape(String s) {
+        StringBuilder b = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' || c == ' ' || c == '\n' || c == '\r' || c == '\t' || c < 0x20) {
+                b.append('%').append(String.format(Locale.US, "%02X", (int) c));
+            } else {
+                b.append(c);
+            }
+        }
+        return b.toString();
+    }
+
+    public static String unescape(String s) {
+        if (s.indexOf('%') < 0) return s;
+        StringBuilder b = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()) {
+                try {
+                    b.append((char) Integer.parseInt(s.substring(i + 1, i + 3), 16));
+                    i += 2;
+                    continue;
+                } catch (NumberFormatException ignored) { }
+            }
+            b.append(c);
+        }
+        return b.toString();
+    }
+
+    public static String hex(byte[] d) {
+        char[] out = new char[d.length * 2];
+        final char[] H = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < d.length; i++) {
+            int v = d[i] & 0xFF;
+            out[i * 2] = H[v >>> 4];
+            out[i * 2 + 1] = H[v & 0xF];
+        }
+        return new String(out);
+    }
+
+    /** Streaming SHA-256 with an optional progress callback. */
+    public interface Progress { void onProgress(long done, long total); }
+
+    public static String sha256(InputStream in, long total, Progress p) throws IOException {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (Exception e) {
+            throw new IOException("SHA-256 unavailable");
+        }
+        byte[] buf = new byte[256 * 1024];
+        long done = 0;
+        long last = 0;
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            md.update(buf, 0, n);
+            done += n;
+            if (p != null && done - last > 4L * 1024 * 1024) {
+                last = done;
+                p.onProgress(done, total);
+            }
+        }
+        if (p != null) p.onProgress(done, total);
+        return hex(md.digest());
+    }
+
+    public static String sha256(File f, Progress p) throws IOException {
+        InputStream in = new FileInputStream(f);
+        try {
+            return sha256(in, f.length(), p);
+        } finally {
+            in.close();
+        }
+    }
+
+    public static String localIpv4() {
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            String wifi = null, p2p = null, other = null;
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface nif = ifs.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String nm = nif.getName();
+                if (nm == null) continue;
+                // A phone with a VPN shows tun0/172.19.x, which is useless for LAN
+                // sharing; prefer wlan0/p2p0 and skip tunnels + cellular links.
+                if (nm.startsWith("tun") || nm.startsWith("tap") || nm.startsWith("rmnet")
+                        || nm.startsWith("dummy") || nm.startsWith("ip6")
+                        || nm.startsWith("sit") || nm.startsWith("gre")
+                        || nm.startsWith("ifb") || nm.startsWith("erspan")
+                        || nm.startsWith("miw") || nm.startsWith("r_rmnet")) continue;
+                for (InetAddress a : Collections.list(nif.getInetAddresses())) {
+                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                    String ip = a.getHostAddress();
+                    if (ip == null || ip.startsWith("169.254.")) continue;
+                    if (nm.startsWith("wlan")) { wifi = ip; }
+                    else if (nm.startsWith("p2p") || nm.startsWith("ap")) { p2p = ip; }
+                    else if (other == null) { other = ip; }
+                }
+            }
+            if (wifi != null) return wifi;
+            if (p2p != null) return p2p;
+            return other;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static InetAddress subnetBroadcast(String ipv4) {
+        // Uses /24 as the practical default for phone hotspots and home LANs.
+        try {
+            String[] p = ipv4.split("\\.");
+            if (p.length != 4) return null;
+            return InetAddress.getByName(p[0] + "." + p[1] + "." + p[2] + ".255");
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static String ipFromInt(int v) {
+        return ((v >>> 24) & 0xFF) + "." + ((v >>> 16) & 0xFF) + "." + ((v >>> 8) & 0xFF) + "." + (v & 0xFF);
+    }
+
+    public static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    public static String safeName(String name) {
+        if (name == null || name.isEmpty()) return "unnamed";
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if ("/\\:*?\"<>|\u0000".indexOf(c) >= 0) b.append('_');
+            else b.append(c);
+        }
+        String s = b.toString().trim();
+        if (s.isEmpty() || s.equals(".") || s.equals("..")) s = "unnamed";
+        if (s.length() > 120) s = s.substring(0, 120);
+        return s;
+    }
+
+    public static String randomCode() {
+        java.util.Random r = new java.util.Random();
+        int n = 100000 + r.nextInt(900000);
+        return Integer.toString(n);
+    }
+
+    public static String shortId() {
+        return new BigInteger(40, new java.security.SecureRandom()).toString(32);
+    }
+
+    public static String join(List<String> parts, String sep) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) b.append(sep);
+            b.append(parts.get(i));
+        }
+        return b.toString();
+    }
+
+    public static List<String> split(String s, char sep) {
+        List<String> out = new ArrayList<>();
+        int start = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == sep) {
+                out.add(s.substring(start, i));
+                start = i + 1;
+            }
+        }
+        out.add(s.substring(start));
+        return out;
+    }
+
+    public static String tag() {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] x = new byte[6];
+        new java.security.SecureRandom().nextBytes(x);
+        for (byte v : x) b.write(v);
+        return hex(b.toByteArray());
+    }
+}

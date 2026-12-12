@@ -1,0 +1,33 @@
+# Build output
+build/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.dex
+*.class
+*.jar
+*.log
+
+# Signing material — never commit these
+.keys/
+*.jks
+*.keystore
+
+# Editor / OS
+.idea/
+*.iml
+.DS_Store
+.vscode/
+
+# Operit workspace metadata
+.operit/
+
+# Local analysis artifacts: decompiler output, third-party binaries, and
+# investigation notes that are not ours to redistribute.
+references/
+
+# Gradle/Java caches
+__pycache__/
+target/
+dist/
