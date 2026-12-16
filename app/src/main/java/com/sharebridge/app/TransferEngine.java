@@ -393,8 +393,17 @@ public final class TransferEngine {
 
         /** Public beacon payload; carries no pairing code or token. */
         private byte[] beaconBytes() {
+            // Trailing sender-IP list (optional 6th field, older parsers
+            // ignore it): the packet source address can be a VPN/cellular
+            // address the receiver cannot reach, so advertise every usable
+            // interface address and let the receiver pick a reachable one.
+            StringBuilder ips = new StringBuilder();
+            for (Fmt.IfaceAddr ia : Fmt.interfaceIpv4s()) {
+                if (ips.length() > 0) ips.append(',');
+                ips.append(ia.ip);
+            }
             return (BEACON + "|" + sessionId + "|" + port + "|"
-                    + Fmt.escape(deviceName) + "|" + items.size())
+                    + Fmt.escape(deviceName) + "|" + items.size() + "|" + ips)
                     .getBytes(StandardCharsets.UTF_8);
         }
 
@@ -430,8 +439,12 @@ public final class TransferEngine {
                                 pkt.getAddress(), pkt.getPort()));
                     } catch (IOException ignored) { }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
                 // Probe answering is best-effort; broadcast still runs.
+                // Logged: a bind failure here (port already held) silently
+                // killed Direct discovery before.
+                if (serving && !cancelled.get())
+                    AppLog.w("share", "探针应答 socket 失败: " + e.getMessage());
             } finally {
                 if (ds != null) ds.close();
             }
@@ -439,23 +452,42 @@ public final class TransferEngine {
 
         private void broadcastLoop() {
             java.net.DatagramSocket ds = null;
+            boolean loggedFailure = false;
             try {
-                ds = new java.net.DatagramSocket();
-                ds.setBroadcast(true);
-                // No pairing code in the beacon: anyone on the LAN can hear it.
-                byte[] msg = beaconBytes();
                 while (serving && !cancelled.get()) {
-                    // Recompute targets every round: in Direct mode the
-                    // hotspot interface (and its subnet) appears after the
-                    // share starts, and the old LAN interface may vanish.
-                    for (InetAddress bc : Fmt.allBroadcasts()) {
-                        try {
-                            ds.send(new java.net.DatagramPacket(msg, msg.length, bc, PORT));
-                        } catch (IOException ignored) { }
+                    try {
+                        if (ds == null) {
+                            ds = new java.net.DatagramSocket();
+                            ds.setBroadcast(true);
+                        }
+                        // No pairing code in the beacon: anyone on the LAN
+                        // can hear it. Recompute payload/targets every round:
+                        // in Direct mode the hotspot interface (and its
+                        // subnet) appears after the share starts.
+                        byte[] msg = beaconBytes();
+                        int sent = 0;
+                        for (InetAddress bc : Fmt.allBroadcasts()) {
+                            try {
+                                ds.send(new java.net.DatagramPacket(msg, msg.length, bc, PORT));
+                                sent++;
+                            } catch (IOException ignored) { }
+                        }
+                        if (sent == 0 && !loggedFailure) {
+                            loggedFailure = true;
+                            AppLog.w("share", "广播发送全部失败，接收端可能搜不到本机"
+                                    + "（可改用扫码/手动 IP 连接）");
+                        }
+                    } catch (Exception e) {
+                        // Never die silently: recreate the socket and retry.
+                        if (!loggedFailure) {
+                            loggedFailure = true;
+                            AppLog.w("share", "广播 socket 异常，正在重试: " + e.getMessage());
+                        }
+                        if (ds != null) { ds.close(); ds = null; }
                     }
                     Thread.sleep(1000);
                 }
-            } catch (Exception ignored) {
+            } catch (InterruptedException ignored) {
             } finally {
                 if (ds != null) ds.close();
             }
@@ -495,7 +527,15 @@ public final class TransferEngine {
                     SocketAddress a = socket.socket().getRemoteSocketAddress();
                     if (a instanceof InetSocketAddress) {
                         InetAddress ia = ((InetSocketAddress) a).getAddress();
-                        if (ia != null) return ia.getHostAddress();
+                        if (ia != null) {
+                            String ip = ia.getHostAddress();
+                            // Dual-stack listener may report IPv4 peers in
+                            // mapped form; normalize so the approved-IP
+                            // check compares like with like.
+                            if (ip != null && ip.startsWith("::ffff:")
+                                    && ip.indexOf('.') > 0) ip = ip.substring(7);
+                            return ip;
+                        }
                     }
                 } catch (Exception ignored) { }
                 return "";
@@ -794,6 +834,9 @@ public final class TransferEngine {
         private final AtomicBoolean accepted = new AtomicBoolean();
         private volatile boolean manifestReady;
         private volatile String failure;
+        private volatile LineChannel ctlChannel;
+        private final java.util.Set<SocketChannel> rangeSockets =
+                java.util.Collections.synchronizedSet(new java.util.HashSet<SocketChannel>());
 
         public Pull(String host, int port, String code, File saveDir, String deviceName, Listener l) {
             this(host, port, code, saveDir, deviceName, 0, l);
@@ -837,17 +880,26 @@ public final class TransferEngine {
         public void cancel() {
             AppLog.w("recv", "用户取消接收");
             cancelled.set(true); consent.countDown();
+            // Close live sockets so a blocked connect/read unblocks at once
+            // instead of holding the sender's pending-approval slot (which
+            // made immediate retries fail with ERR busy).
+            LineChannel c = ctlChannel;
+            if (c != null) c.close();
+            synchronized (rangeSockets) {
+                for (SocketChannel sc : rangeSockets) closeQuietly(sc);
+            }
         }
 
         @Override public void run() {
             LineChannel ctl = null;
             try {
                 listener.onState("connecting", "正在连接 " + host + ":" + port);
-                SocketChannel s = LineChannel.connectChannel(host, port, 6000);
+                SocketChannel s = LineChannel.connectChannel(host, port, 10000);
                 // Waiting for sender approval (60s) + manifest hashing can
                 // take minutes; the read timeout must cover both.
                 s.socket().setSoTimeout(1800000);
                 ctl = new LineChannel(s);
+                ctlChannel = ctl;
                 String manual = (code == null || code.trim().isEmpty()) ? "-" : code.trim();
                 ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual);
                 listener.onState("connecting", "已连接，等待发送端批准…");
@@ -1166,6 +1218,7 @@ public final class TransferEngine {
 
         private void fetchRange(Item it, File part, long offset, long len) throws IOException {
             SocketChannel s = LineChannel.connectChannel(host, port, 8000);
+            rangeSockets.add(s);
             s.socket().setSoTimeout(30000);
             LineChannel ch = new LineChannel(s);
             RandomAccessFile raf = null;
@@ -1212,6 +1265,7 @@ public final class TransferEngine {
                 if (fc != null) fc.force(false);
                 if (got != expect) throw new IOException("字节数不足 " + got + "/" + expect);
             } finally {
+                rangeSockets.remove(s);
                 stats.conns--;
                 closeQuietly(fc);
                 closeQuietly(raf);

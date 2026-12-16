@@ -35,6 +35,11 @@ import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.Bitmap;
+import android.graphics.ImageFormat;
+import android.hardware.Camera;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
@@ -84,6 +89,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK = 41;
     private static final int REQ_PICK_FOLDER = 44;
     private static final int REQ_EXPORT_LOG = 46;
+    private static final int REQ_CAMERA = 47;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -185,9 +191,19 @@ public class MainActivity extends Activity {
     private View rootBrowserBar;
     private final List<TransferEngine.Item> activeItems = new ArrayList<>();
 
-    private final Map<String, Discovered> discovered = new LinkedHashMap<>();
-    private DatagramSocket beaconSocket;
-    private boolean discovering;
+    private final Map<String, Discovered> discovered =
+            java.util.Collections.synchronizedMap(new LinkedHashMap<String, Discovered>());
+    private volatile DatagramSocket beaconSocket;
+    private volatile boolean discovering;
+    private Runnable discoveryProbeRunnable;
+    // QR connect state: hosts left to try, payload waiting for hotspot join.
+    private final java.util.ArrayDeque<String> qrHostsLeft = new java.util.ArrayDeque<>();
+    private ConnectQr.Payload qrPending;
+    private int qrPort = TransferEngine.PORT;
+    private String qrCode = "";
+    private String qrName = "对端设备";
+    private Camera scanCamera;
+    private boolean scanDecoding;
 
     private String deviceName;
     private String saveRoot;
@@ -297,6 +313,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        stopScanCamera();
         stopDiscovery();
         if (share != null) share.cancel();
         if (pull != null) pull.cancel();
@@ -1050,6 +1067,16 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int requestCode,
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                showScan();
+            } else {
+                toast("未授予相机权限，可用手动配对输入 IP 与配对码连接");
+                showReceive();
+            }
+            return;
+        }
         if (requestCode != REQ_DIRECT_PERM) return;
         boolean ok = grantResults.length > 0;
         for (int r : grantResults) {
@@ -1092,6 +1119,7 @@ public class MainActivity extends Activity {
         stopDirectProbes();
         if (p2p != null) DirectHotspot.leaveP2p(this, p2p);
         if (cb != null || wasBound) DirectHotspot.leave(this, cb);
+        if (wasBound) restartDiscovery();
     }
 
     /**
@@ -1152,6 +1180,7 @@ public class MainActivity extends Activity {
     }
 
     private void clear() {
+        stopScanCamera();
         if (rootBrowserBar != null) {
             root.removeView(rootBrowserBar);
             rootBrowserBar = null;
@@ -3515,6 +3544,9 @@ public class MainActivity extends Activity {
             return;
         }
         share = s;
+        // Our own discovery socket also binds UDP 47777 and would steal
+        // unicast probes meant for the share's probe responder.
+        stopDiscovery();
         shareThread = new Thread(s, "share");
         shareThread.setDaemon(true);
         shareThread.start();
@@ -3550,6 +3582,7 @@ public class MainActivity extends Activity {
                 lastResult = msg;
                 stopDirectSenderAsync();
                 closeSendShell();
+                startDiscovery();
                 showResult(ok, msg, false);
             });
         }
@@ -3644,6 +3677,23 @@ public class MainActivity extends Activity {
             v.addView(hs);
         }
 
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout qrCard = Ui.card(this);
+        qrCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        qrCard.addView(Ui.label(this, "扫码连接"));
+        qrCard.addView(Ui.spacer(this, 10));
+        ImageView qrImg = new ImageView(this);
+        int qrSize = Theme.dp(this, 220);
+        qrImg.setLayoutParams(new LinearLayout.LayoutParams(qrSize, qrSize));
+        Bitmap qrBmp = makeQrBitmap(s);
+        if (qrBmp != null) qrImg.setImageBitmap(qrBmp);
+        qrCard.addView(qrImg);
+        qrCard.addView(Ui.spacer(this, 8));
+        qrCard.addView(Ui.text(this,
+                "接收端点「扫码连接」扫这里即可直连（仍需你批准对方设备）",
+                12, Theme.TEXT_MUTE, Theme.body()));
+        v.addView(qrCard);
+
         v.addView(Ui.spacer(this, 22));
 
         LinearLayout pulse = Ui.row(this);
@@ -3690,6 +3740,7 @@ public class MainActivity extends Activity {
 
     private void showReceive() {
         screen = "receive";
+        startDiscovery();
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header("接收", this::showHome));
@@ -3712,7 +3763,7 @@ public class MainActivity extends Activity {
         head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         TextView rescan = Ui.mono(this, "刷新", 11, Theme.ACCENT_DEEP);
         rescan.setClickable(true);
-        rescan.setOnClickListener(x -> { discovered.clear(); showReceive(); });
+        rescan.setOnClickListener(x -> { discovered.clear(); restartDiscovery(); showReceive(); });
         head.addView(rescan);
         near.addView(head);
         near.addView(Ui.spacer(this, 12));
@@ -3749,6 +3800,12 @@ public class MainActivity extends Activity {
             }
         }
         v.addView(near);
+
+        v.addView(Ui.spacer(this, 16));
+        TextView scan = Ui.button(this, "扫码连接", Theme.ACCENT, 0xFFFFFFFF);
+        scan.setOnClickListener(x -> ensureCameraThenScan());
+        Ui.press(scan);
+        v.addView(scan);
 
         v.addView(Ui.spacer(this, 22));
 
@@ -3842,6 +3899,10 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 directBound = true;
                 directJoinedSsid = ssid;
+                // Sockets created before bindProcessToNetwork keep the old
+                // network; recreate discovery so probes/beacons use the
+                // hotspot. This was a Direct-mode connect failure cause.
+                restartDiscovery();
                 AppLog.i("direct", "已加入" + (viaP2p ? " Wi-Fi Direct 组" : "热点")
                         + (gatewayGuess == null ? "" : " · 发送端 " + gatewayGuess));
                 directGateway = gatewayGuess;
@@ -3852,6 +3913,15 @@ public class MainActivity extends Activity {
                                         : "（发送端 " + gatewayGuess + "）"),
                         Theme.GREEN);
                 startDirectProbes();
+                if (qrPending != null) {
+                    final ConnectQr.Payload qr = qrPending;
+                    qrPending = null;
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (directBound && pull == null) connectQr(qr);
+                        }
+                    }, 800);
+                }
                 // Beacon timeout: manual-IP escape hatch.
                 ui.postDelayed(new Runnable() {
                     @Override public void run() {
@@ -4027,6 +4097,16 @@ public class MainActivity extends Activity {
         @Override public void onItemDone(TransferEngine.Item item) { }
         @Override public void onFinished(final boolean ok, final String msg) {
             ui.post(() -> {
+                // QR payload may list several sender IPs; if connecting to
+                // one failed before the manifest, try the next.
+                if (!ok && pull != null && !pull.manifestReady()
+                        && !qrHostsLeft.isEmpty()) {
+                    String next = qrHostsLeft.poll();
+                    AppLog.w("qr", "连接失败，尝试下一个发送端 IP " + next);
+                    connect(next, qrPort, qrCode, qrName);
+                    return;
+                }
+                qrHostsLeft.clear();
                 lastResult = msg;
                 leaveDirectReceiver();
                 if (ok && pullBundleRestoreActive && pullStageDir != null) {
@@ -5098,40 +5178,311 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    // ------------------------------------------------------------ QR connect
+
+    private Bitmap makeQrBitmap(TransferEngine.Share s) {
+        try {
+            java.util.List<String> hosts = new ArrayList<>();
+            if (directSession != null && directSession.ip != null)
+                hosts.add(directSession.ip);
+            for (Fmt.IfaceAddr ia : Fmt.interfaceIpv4s()) {
+                if (!hosts.contains(ia.ip)) hosts.add(ia.ip);
+            }
+            String payload = ConnectQr.encode(hosts, s.port, s.code(), s.sessionId(),
+                    deviceName,
+                    directSession != null ? directSession.ssid : null,
+                    directSession != null ? directSession.passphrase : null);
+            com.google.zxing.common.BitMatrix m = new com.google.zxing.qrcode.QRCodeWriter()
+                    .encode(payload, com.google.zxing.BarcodeFormat.QR_CODE, 640, 640);
+            Bitmap bmp = Bitmap.createBitmap(640, 640, Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < 640; y++) {
+                for (int x = 0; x < 640; x++) {
+                    bmp.setPixel(x, y, m.get(x, y) ? 0xFF191817 : 0xFFFFFFFF);
+                }
+            }
+            return bmp;
+        } catch (Exception e) {
+            AppLog.w("qr", "二维码生成失败: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void ensureCameraThenScan() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        showScan();
+    }
+
+    private void showScan() {
+        screen = "scan";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("接收 · 扫码连接", this::showReceive));
+        v.addView(Ui.spacer(this, 20));
+        v.addView(Ui.text(this, "扫描发送端等待页上的二维码",
+                20, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(Ui.text(this,
+                "扫码只是省去搜索与输配对码，连接后仍需发送端批准你的设备。"
+                        + "Direct 二维码会带热点信息，扫完自动加入热点再连接。",
+                13, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 18));
+        SurfaceView preview = new SurfaceView(this);
+        int size = Theme.dp(this, 320);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        preview.setLayoutParams(lp);
+        v.addView(preview);
+        v.addView(Ui.spacer(this, 18));
+        TextView manual = Ui.ghost(this, "改用手动配对");
+        manual.setOnClickListener(x -> showReceive());
+        v.addView(manual);
+        swap(v);
+        startScanCamera(preview);
+    }
+
+    private void startScanCamera(final SurfaceView preview) {
+        preview.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                try {
+                    scanCamera = Camera.open();
+                    if (scanCamera == null) throw new Exception("无法打开相机");
+                    Camera.Parameters params = scanCamera.getParameters();
+                    params.setPreviewFormat(ImageFormat.NV21);
+                    java.util.List<Camera.Size> sizes = params.getSupportedPreviewSizes();
+                    Camera.Size best = null;
+                    for (Camera.Size sz : sizes) {
+                        if (sz.width >= 640 && sz.width <= 1920
+                                && (best == null || sz.width < best.width)) best = sz;
+                    }
+                    if (best != null) params.setPreviewSize(best.width, best.height);
+                    java.util.List<String> focus = params.getSupportedFocusModes();
+                    if (focus != null && focus.contains(
+                            Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE)) {
+                        params.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
+                    }
+                    scanCamera.setParameters(params);
+                    scanCamera.setDisplayOrientation(90);
+                    scanCamera.setPreviewDisplay(holder);
+                    final int pw = scanCamera.getParameters().getPreviewSize().width;
+                    final int ph = scanCamera.getParameters().getPreviewSize().height;
+                    scanDecoding = true;
+                    scanCamera.setPreviewCallback(new Camera.PreviewCallback() {
+                        private long lastTry;
+                        @Override public void onPreviewFrame(byte[] data, Camera cam) {
+                            long now = System.currentTimeMillis();
+                            if (!scanDecoding || now - lastTry < 250) return;
+                            lastTry = now;
+                            String text = decodeQrFrame(data, pw, ph);
+                            if (text != null) {
+                                scanDecoding = false;
+                                ui.post(new Runnable() {
+                                    @Override public void run() { onScanned(text); }
+                                });
+                            }
+                        }
+                    });
+                    scanCamera.startPreview();
+                } catch (Exception e) {
+                    AppLog.w("qr", "相机启动失败: " + e.getMessage());
+                    toast("相机启动失败，可用手动配对连接");
+                    showReceive();
+                }
+            }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) { }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { stopScanCamera(); }
+        });
+    }
+
+    private String decodeQrFrame(byte[] data, int w, int h) {
+        // Try as-is, then rotated 90 degrees (portrait preview frames are
+        // landscape buffers on most phones).
+        String text = decodeQrOnce(data, w, h);
+        if (text != null) return text;
+        byte[] rotated = new byte[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                rotated[x * h + (h - 1 - y)] = data[y * w + x];
+            }
+        }
+        return decodeQrOnce(rotated, h, w);
+    }
+
+    private String decodeQrOnce(byte[] data, int w, int h) {
+        try {
+            com.google.zxing.PlanarYUVLuminanceSource src =
+                    new com.google.zxing.PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false);
+            com.google.zxing.BinaryBitmap bmp = new com.google.zxing.BinaryBitmap(
+                    new com.google.zxing.common.HybridBinarizer(src));
+            java.util.Map<com.google.zxing.DecodeHintType, Object> hints =
+                    new java.util.EnumMap<>(com.google.zxing.DecodeHintType.class);
+            hints.put(com.google.zxing.DecodeHintType.TRY_HARDER, Boolean.TRUE);
+            return new com.google.zxing.qrcode.QRCodeReader().decode(bmp, hints).getText();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void stopScanCamera() {
+        scanDecoding = false;
+        if (scanCamera != null) {
+            try { scanCamera.setPreviewCallback(null); } catch (Exception ignored) { }
+            try { scanCamera.stopPreview(); } catch (Exception ignored) { }
+            try { scanCamera.release(); } catch (Exception ignored) { }
+            scanCamera = null;
+        }
+    }
+
+    private void onScanned(String text) {
+        stopScanCamera();
+        final ConnectQr.Payload payload;
+        try {
+            payload = ConnectQr.decode(text);
+        } catch (IllegalArgumentException e) {
+            AppLog.w("qr", "扫码解析失败: " + e.getMessage());
+            toast(e.getMessage());
+            showReceive();
+            return;
+        }
+        AppLog.i("qr", "扫码成功 · " + payload.hosts.size() + " 个候选 IP"
+                + (payload.ssid.isEmpty() ? "" : " · Direct 热点"));
+        if (!payload.ssid.isEmpty()
+                && !(directBound && payload.ssid.equals(directJoinedSsid))) {
+            // Join the sender hotspot first; onDirectJoined connects after.
+            qrPending = payload;
+            recvTransport = TransportMode.DIRECT;
+            prefs.edit().putString("recv_transport", "direct")
+                    .putString("direct_ssid", payload.ssid)
+                    .putString("direct_pass", payload.pass).apply();
+            showReceive();
+            toast("正在加入发送端热点 " + payload.ssid + "…");
+            joinDirectReceiver();
+            return;
+        }
+        connectQr(payload);
+    }
+
+    private void connectQr(ConnectQr.Payload payload) {
+        qrHostsLeft.clear();
+        qrHostsLeft.addAll(payload.hosts);
+        qrPort = payload.port;
+        qrCode = payload.code;
+        qrName = payload.name.isEmpty() ? "对端设备" : payload.name;
+        String first = qrHostsLeft.poll();
+        if (first == null) { toast("二维码里没有可用的发送端 IP"); return; }
+        toast("正在连接 " + qrName + "…");
+        connect(first, qrPort, qrCode, qrName);
+    }
+
     // -------------------------------------------------------------- discovery
 
+    /**
+     * Discovery listener with self-healing: a dead bind/receive used to be
+     * swallowed with discovering stuck true, so the receiver searched
+     * forever and never recovered (one cause of "cannot connect" in both
+     * LAN and Direct). Now failures are logged and retried, and callers
+     * restart discovery after network switches so the socket is created
+     * on the current network (bindProcessToNetwork only affects sockets
+     * created after binding).
+     */
     private void startDiscovery() {
         if (discovering) return;
         discovering = true;
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
+            if (wm != null && mcastLock == null) {
                 mcastLock = wm.createMulticastLock("sharebridge");
                 mcastLock.setReferenceCounted(false);
                 mcastLock.acquire();
             }
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            AppLog.w("discover", "MulticastLock 获取失败: " + e.getMessage());
+        }
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
-                try {
-                    DatagramSocket ds = new DatagramSocket(null);
-                    ds.setReuseAddress(true);
-                    ds.setBroadcast(true);
-                    ds.bind(new InetSocketAddress(TransferEngine.PORT));
-                    beaconSocket = ds;
-                    byte[] buf = new byte[1024];
-                    while (discovering) {
-                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                        ds.receive(pkt);
-                        String s = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8");
-                        handleBeacon(s, pkt.getAddress().getHostAddress());
+                while (discovering) {
+                    DatagramSocket ds = null;
+                    try {
+                        ds = new DatagramSocket(null);
+                        ds.setReuseAddress(true);
+                        ds.setBroadcast(true);
+                        ds.bind(new InetSocketAddress(TransferEngine.PORT));
+                        ds.setSoTimeout(2000);
+                        beaconSocket = ds;
+                        byte[] buf = new byte[1024];
+                        while (discovering) {
+                            DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                            try {
+                                ds.receive(pkt);
+                            } catch (java.net.SocketTimeoutException e) {
+                                continue;
+                            }
+                            String text = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8");
+                            handleBeacon(text, pkt.getAddress().getHostAddress());
+                        }
+                    } catch (Exception e) {
+                        if (discovering) {
+                            AppLog.w("discover", "发现 socket 异常，2 秒后重试: "
+                                    + e.getMessage());
+                            try { Thread.sleep(2000); }
+                            catch (InterruptedException ignored) { }
+                        }
+                    } finally {
+                        if (beaconSocket == ds) beaconSocket = null;
+                        if (ds != null) ds.close();
                     }
-                } catch (Exception ignored) {
                 }
             }
         }, "discovery");
         t.setDaemon(true);
         t.start();
+        startDiscoveryProbes();
+    }
+
+    /**
+     * Active probing while on the receive screen: broadcast a probe so the
+     * sender replies unicast. Covers routers/hotspots that filter the
+     * sender's broadcast beacons but pass ours (and vice versa).
+     */
+    private void startDiscoveryProbes() {
+        if (discoveryProbeRunnable != null) return;
+        discoveryProbeRunnable = new Runnable() {
+            @Override public void run() {
+                if (!discovering) { discoveryProbeRunnable = null; return; }
+                if ("receive".equals(screen) && pull == null) {
+                    DatagramSocket ds = beaconSocket;
+                    if (ds != null && !ds.isClosed()) {
+                        byte[] probe = DirectConfig.probeBytes();
+                        try {
+                            for (InetAddress bc : Fmt.allBroadcasts()) {
+                                try {
+                                    ds.send(new DatagramPacket(probe, probe.length,
+                                            bc, TransferEngine.PORT));
+                                } catch (Exception ignored) { }
+                            }
+                            if (directBound && directGateway != null) {
+                                ds.send(new DatagramPacket(probe, probe.length,
+                                        InetAddress.getByName(directGateway),
+                                        TransferEngine.PORT));
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                }
+                ui.postDelayed(this, 2000);
+            }
+        };
+        ui.post(discoveryProbeRunnable);
+    }
+
+    /** Recreates the discovery socket on the current network. */
+    private void restartDiscovery() {
+        stopDiscovery();
+        startDiscovery();
     }
 
     private void handleBeacon(String s, String host) {
@@ -5139,16 +5490,44 @@ public class MainActivity extends Activity {
         String[] p = s.split("\\|");
         if (p.length < 5) return;
         try {
-            Discovered d = new Discovered(p[1], Fmt.unescape(p[3]), Integer.parseInt(p[2]), host,
+            // Prefer an advertised sender IP on one of our subnets over the
+            // packet source, which may be an unreachable VPN/cellular addr.
+            String chosen = host;
+            if (p.length >= 6 && !p[5].isEmpty()) {
+                java.util.Set<String> mine = new java.util.HashSet<>();
+                for (Fmt.IfaceAddr ia : Fmt.interfaceIpv4s()) mine.add(ia.ip);
+                String first = null;
+                for (String cand : p[5].split(",")) {
+                    if (first == null) first = cand;
+                    if (mine.contains(cand)) continue; // our own beacon
+                    String prefix = cand.substring(0, cand.lastIndexOf('.') + 1);
+                    boolean sameSubnet = false;
+                    for (String my : mine) if (my.startsWith(prefix)) sameSubnet = true;
+                    if (sameSubnet) { chosen = cand; break; }
+                }
+                boolean allMine = true;
+                for (String cand : p[5].split(",")) {
+                    if (!mine.contains(cand)) allMine = false;
+                }
+                if (allMine) return; // our own beacon heard back
+            }
+            Discovered d = new Discovered(p[1], Fmt.unescape(p[3]), Integer.parseInt(p[2]), chosen,
                     Integer.parseInt(p[4]));
             boolean changed;
             Discovered old = discovered.get(d.session);
-            changed = old == null || old.name.equals(d.name) == false || old.count != d.count;
+            changed = old == null || !old.name.equals(d.name) || old.count != d.count
+                    || !old.host.equals(d.host);
             discovered.put(d.session, d);
+            if (old == null) {
+                AppLog.i("discover", "发现分享 · " + d.name + "（" + d.host
+                        + "）· " + d.count + " 个文件");
+            }
             if (directBound && recvTransport.isDirect() && pull == null
                     && !d.session.equals(directAutoSession)) {
                 // Joined the sender hotspot and heard its beacon: connect
                 // straight away (sender approval still gates the manifest).
+                // A scanned QR payload takes precedence (it carries code).
+                if (qrPending != null) return;
                 directAutoSession = d.session;
                 final Discovered found = d;
                 ui.post(new Runnable() {
@@ -5164,16 +5543,13 @@ public class MainActivity extends Activity {
             if (changed && !recvTransport.isDirect()) {
                 ui.post(new Runnable() {
                     @Override public void run() {
-                        // refresh only when the receive screen is visible
-                        if (content.getChildCount() == 1) {
-                            // cheap guard: rebuild if we are on the receive screen
-                            TextView probe = findText(content, "附近的分享");
-                            if (probe != null) showReceive();
-                        }
+                        if ("receive".equals(screen)) showReceive();
                     }
                 });
             }
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            AppLog.w("discover", "广播解析失败: " + e.getMessage());
+        }
     }
 
     private TextView findText(View v, String needle) {
@@ -5193,6 +5569,10 @@ public class MainActivity extends Activity {
 
     private void stopDiscovery() {
         discovering = false;
+        if (discoveryProbeRunnable != null) {
+            ui.removeCallbacks(discoveryProbeRunnable);
+            discoveryProbeRunnable = null;
+        }
         if (beaconSocket != null) {
             try { beaconSocket.close(); } catch (Exception ignored) { }
             beaconSocket = null;

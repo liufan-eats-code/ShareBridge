@@ -6,7 +6,7 @@ ShareBridge is not affiliated with, and does not speak the wire protocol of, any
 
 ## What it does
 
-- **Send / Receive roles.** Start a session, discover the peer over UDP broadcast, connect over TCP.
+- **Send / Receive roles.** Start a session, discover the peer over UDP broadcast (sender beacons plus receiver probes, so broadcast-filtering routers still work), connect over TCP. Or skip discovery entirely: the sender waiting screen shows a **QR code** (sender IPs, port, pairing code, and in Direct mode the hotspot SSID/password) and the receiver's **扫码连接** scans it and connects directly - sender approval still applies and the session token is never in the QR code.
 - **Folders.** Pick whole folders (SAF tree or a local/Root path): relative paths, empty directories and modification times are preserved, duplicate names are renamed (`name (2).ext`) instead of overwriting.
 - **Sender approval (protocol v2).** The UDP beacon carries no pairing code. When a device connects, the sender must approve it on screen before the manifest is sent; range requests then need a per-session 128-bit token and must come from the approved device's IP. A manual 6-digit code is still available for the no-discovery case, with lockout after 5 wrong tries.
 - **Parallel range transfers.** Each file is split into byte ranges served by multiple connections, so a single large file can saturate the link. Connection count is configurable (auto, or a fixed 2/4/6/8/12).

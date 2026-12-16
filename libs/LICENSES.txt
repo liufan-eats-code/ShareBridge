@@ -440,3 +440,10 @@ Shizuku API license (Apache License 2.0)
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+
+ZXing core 3.5.3 (libs/zxing-core.jar, trimmed to QR-code classes only:
+  com.google.zxing root + common + qrcode packages)
+  QR code encode/decode for scan-to-connect.
+  Source: https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar
+  License: Apache License 2.0 (full text above).
