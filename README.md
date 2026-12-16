@@ -15,6 +15,7 @@ ShareBridge is not affiliated with, and does not speak the wire protocol of, any
 - **Live progress.** Current file name, bytes done / total, percentage, instantaneous speed, and a segmented bar per connection.
 - **Explicit consent, both ways.** The sender approves the connecting device, and nothing is written to disk until the receiving side confirms the manifest.
 - **Self-test.** A loopback transfer you can size yourself (fixed steps or any custom MB value) that streams synthetic data through the real TCP path and compares every byte, without filling your storage.
+- **Diagnostics log.** A rolling 512 KB log (one rotated backup) under the app's private files directory, also mirrored to logcat, with a crash handler that records the uncaught exception before the app exits. Settings → 运行日志 lets you view, export, share or clear it; the export is a timestamped `.txt` with a version/device header, shared read-only through a single-directory provider. Pairing codes, session tokens, passphrases and hotspot passwords are redacted before they are written, so a log can be handed over without leaking a session.
 
 ## Privilege modes (opt-in, local only)
 
