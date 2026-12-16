@@ -201,6 +201,15 @@ public final class TransferEngine {
         /** Empty directories to recreate on the receiver (unescaped rel paths). */
         public final List<String> dirs = new ArrayList<>();
         private volatile boolean autoApprove = false;
+        // --- post-connection remote file access (远程文件) ---
+        private volatile RemoteFiles.Provider remoteProvider;
+        private volatile boolean peerSupportsRemote;
+        private volatile RemoteFiles.Peer peerRemote;
+        private volatile String peerName = "对端设备";
+        /** Transfer finished but the approved session stays up for remote access. */
+        private volatile boolean sessionKept;
+        /** Control link of a kept session, so cancel() can send ABORT. */
+        private volatile LineChannel keptCtl;
         // Approval state, guarded by approvalLock.
         private final Object approvalLock = new Object();
         private CountDownLatch pendingLatch;
@@ -255,6 +264,18 @@ public final class TransferEngine {
         /** Self-test / host-test only: approve the first peer without UI. */
         public void setAutoApprove(boolean v) { autoApprove = v; }
 
+        /** Enables serving remote-file commands to the approved peer. */
+        public void setRemoteProvider(RemoteFiles.Provider p) { remoteProvider = p; }
+
+        /** The peer's remote host, once it advertises one after ACCEPT. */
+        public RemoteFiles.Peer peerRemote() { return peerRemote; }
+
+        /** True while the approved session is kept alive for remote access. */
+        public boolean sessionKept() { return sessionKept; }
+
+        /** Ends the kept session (also stops the listener). */
+        public void endSession() { cancel(); }
+
         /** UI callback for the pending "peer-request" state. */
         public void approvePeer() { decidePeer(true); }
         public void rejectPeer() { decidePeer(false); }
@@ -285,6 +306,18 @@ public final class TransferEngine {
             cancelled.set(true);
             serving = false;
             decidePeer(false);
+            // A kept session has already reported FINISH, so the peer is no
+            // longer reading for transfer lines - it only waits for ABORT.
+            // Without this the other side kept showing "连接保持中" while
+            // every remote command hit a closed port.
+            LineChannel kept = keptCtl;
+            keptCtl = null;
+            if (kept != null) {
+                try { kept.send("ABORT"); } catch (Exception ignored) { }
+                // Close too: a peer that vanished must not leave this thread
+                // blocked in read() forever.
+                closeQuietly(kept);
+            }
             closeQuietly(server);
             synchronized (open) {
                 for (SocketChannel s : open) closeQuietly(s);
@@ -454,7 +487,7 @@ public final class TransferEngine {
             java.net.DatagramSocket ds = null;
             boolean loggedFailure = false;
             try {
-                while (serving && !cancelled.get()) {
+                while (serving && !cancelled.get() && !sessionKept) {
                     try {
                         if (ds == null) {
                             ds = new java.net.DatagramSocket();
@@ -510,6 +543,20 @@ public final class TransferEngine {
                     String head = ch.readRequired();
                     if (head.startsWith("HELLO ")) {
                         control(ch, head.substring(6));
+                    } else if (head.startsWith("R")) {
+                        String okIp;
+                        boolean approved;
+                        synchronized (approvalLock) {
+                            approved = peerApproved;
+                            okIp = approvedIp;
+                        }
+                        if (!approved) {
+                            ch.send("ERR not-approved "
+                                    + Fmt.escape("未批准的设备不能远程访问"));
+                        } else if (!RemoteFiles.handle(ch, head, token, okIp,
+                                peerIp(), peerName, remoteProvider)) {
+                            ch.send("ERR bad-request");
+                        }
                     } else if (head.startsWith("GET ")) {
                         range(ch, head.substring(4));
                     } else {
@@ -550,7 +597,12 @@ public final class TransferEngine {
                 String[] hp = rest.split(" ");
                 String nonce = hp.length > 0 ? hp[0] : "";
                 String peerName = hp.length > 1 ? Fmt.unescape(hp[1]) : "对端设备";
+                Share.this.peerName = peerName;
                 String manual = hp.length > 2 ? hp[2] : "-";
+                // Optional capability flag: newer receivers advertise R1 so
+                // we may add a REMOTE line to the manifest preamble. Older
+                // receivers never send it and see the exact old byte stream.
+                peerSupportsRemote = hp.length > 3 && "R1".equals(hp[3]);
                 String ip = peerIp();
 
                 synchronized (approvalLock) {
@@ -618,6 +670,13 @@ public final class TransferEngine {
                 try { hashesReady.await(30, TimeUnit.MINUTES); }
                 catch (InterruptedException ignored) { }
                 ch.send("TOKEN " + token);
+                if (peerSupportsRemote) {
+                    RemoteFiles.Provider rp = remoteProvider;
+                    boolean en = rp != null && rp.enabled();
+                    int lvl = rp == null ? 0 : rp.level();
+                    ch.send("REMOTE " + (en ? 1 : 0) + " " + lvl + " "
+                            + Fmt.escape(RemoteFs.scopeLabel(lvl)));
+                }
                 ch.send("DIRS " + dirs.size());
                 for (String d : dirs) ch.send("DIR " + Fmt.escape(d));
                 ch.send("COUNT " + items.size());
@@ -646,7 +705,25 @@ public final class TransferEngine {
                 int failures = 0;
                 while ((line = ch.read()) != null) {
                     try {
-                        if (line.startsWith("DONE ")) {
+                        if (line.startsWith("REMOTE ")) {
+                            // Receiver's own remote host: REMOTE <port> <token>
+                            // <enabled> <level> <escapedLabel>
+                            String[] rp = line.split(" ");
+                            if (rp.length >= 6) {
+                                try {
+                                    int rport = Integer.parseInt(rp[1]);
+                                    boolean en = "1".equals(rp[3]);
+                                    int lvl = Integer.parseInt(rp[4]);
+                                    peerRemote = new RemoteFiles.Peer(peerIp(), rport,
+                                            rp[2], lvl, Fmt.unescape(rp[5]), en, peerName);
+                                    AppLog.i("remote", "对方远程文件"
+                                            + (en ? "已开放 · " + RemoteFs.scopeLabel(lvl)
+                                                  : "未开放（对方关闭了允许远程访问）"));
+                                    listener.onState("remote-ready",
+                                            en ? RemoteFs.scopeLabel(lvl) : "disabled");
+                                } catch (NumberFormatException ignored) { }
+                            }
+                        } else if (line.startsWith("DONE ")) {
                             int idx = Integer.parseInt(line.substring(5).trim());
                             if (idx >= 0 && idx < items.size()) {
                                 Item it = items.get(idx);
@@ -656,33 +733,78 @@ public final class TransferEngine {
                         } else if (line.startsWith("FAIL ")) {
                             failures++;
                         } else if (line.startsWith("FINISH")) {
+                            // Decide session retention BEFORE notifying the UI.
+                            // onFinished runs on the main thread and reads
+                            // sessionKept through remoteSessionAlive(); setting
+                            // it afterwards let the UI conclude the session had
+                            // ended and tear it down (null share, stop hotspot,
+                            // restart discovery) while this thread kept the
+                            // control link open.
+                            // Both sides must be open: keeping the session when
+                            // the peer closed remote access would leave us
+                            // waiting on a link the receiver already finished
+                            // (it ends unless ITS peerRemote is enabled too).
+                            if (peerSupportsRemote && remoteProvider != null
+                                    && remoteProvider.enabled()
+                                    && peerRemote != null && peerRemote.enabled) {
+                                keptCtl = ch;
+                                sessionKept = true;
+                                AppLog.i("remote", "会话保持连接，可互相远程浏览文件");
+                            }
                             if (failures == 0) {
                                 AppLog.i("share", "发送完成 · " + items.size()
                                         + " 个文件 · " + Fmt.bytes(total())
                                         + " · 平均 " + Fmt.speed(stats.speed));
-                                listener.onFinished(true, "全部文件已送达并通过校验");
+                                listener.onFinished(true, items.isEmpty()
+                                        ? "仅连接会话已建立（未选择文件）"
+                                        : "全部文件已送达并通过校验");
                             } else {
                                 AppLog.e("share", "发送完成但 " + failures
                                         + " 个文件传输或校验失败");
                                 listener.onFinished(false, failures + " 个文件传输或校验失败");
+                            }
+                            // Keep the approved session up for remote file
+                            // access when both sides support it; the UI ends
+                            // it explicitly. Beacon stops (sessionKept).
+                            if (sessionKept) {
+                                // Keep reading: peer may still send ABORT.
+                                continue;
                             }
                             serving = false;
                             return;
                         } else if (line.startsWith("ERROR ")) {
                             AppLog.e("share", "接收端报告失败: "
                                     + Fmt.unescape(line.substring(6)));
-                            listener.onFinished(false, Fmt.unescape(line.substring(6)));
+                            if (sessionKept) {
+                                sessionKept = false;
+                                keptCtl = null;
+                                listener.onState("remote-ended", "对方已断开连接");
+                            } else {
+                                listener.onFinished(false, Fmt.unescape(line.substring(6)));
+                            }
                             serving = false;
                             return;
                         } else if (line.startsWith("ABORT")) {
                             AppLog.w("share", "接收端中断了传输");
-                            listener.onFinished(false, "接收端中断了传输");
+                            if (sessionKept) {
+                                sessionKept = false;
+                                keptCtl = null;
+                                listener.onState("remote-ended", "对方已断开连接");
+                            } else {
+                                listener.onFinished(false, "接收端中断了传输");
+                            }
                             serving = false;
                             return;
                         }
                     } catch (RuntimeException ignored) { }
                 }
-                if (!cancelled.get()) listener.onFinished(false, "接收端未发完成确认就断开了连接");
+                if (sessionKept) {
+                    sessionKept = false;
+                    AppLog.i("remote", "对方已断开，远程会话结束");
+                    listener.onState("remote-ended", "对方已断开连接");
+                } else if (!cancelled.get()) {
+                    listener.onFinished(false, "接收端未发完成确认就断开了连接");
+                }
                 serving = false;
             }
 
@@ -835,6 +957,13 @@ public final class TransferEngine {
         private volatile boolean manifestReady;
         private volatile String failure;
         private volatile LineChannel ctlChannel;
+        // --- post-connection remote file access ---
+        private volatile RemoteFiles.Provider remoteProvider;
+        private volatile RemoteFiles.Peer peerRemote;
+        private volatile RemoteFiles.Host remoteHost;
+        private volatile boolean sessionKept;
+        /** Set when the local user ends the session, so no "peer left" report. */
+        private volatile boolean endedLocally;
         private final java.util.Set<SocketChannel> rangeSockets =
                 java.util.Collections.synchronizedSet(new java.util.HashSet<SocketChannel>());
 
@@ -861,6 +990,58 @@ public final class TransferEngine {
 
         public Stats stats() { return stats; }
         public boolean manifestReady() { return manifestReady; }
+
+        /** Enables hosting remote-file access for the sender after ACCEPT. */
+        public void setRemoteProvider(RemoteFiles.Provider p) { remoteProvider = p; }
+
+        /** The sender's remote host (from the REMOTE manifest line). */
+        public RemoteFiles.Peer peerRemote() { return peerRemote; }
+
+        public boolean sessionKept() { return sessionKept; }
+
+        /**
+         * Blocks on a kept session's control link so the peer ending the
+         * session (ABORT or a half-closed socket) tears our remote host down
+         * too. Without this the receiver kept advertising a host nobody could
+         * reach and the UI never said "对方已断开".
+         */
+        private void awaitRemoteEnd(LineChannel ctl) {
+            try {
+                // No read timeout while kept: an idle session is a valid state,
+                // and a spurious timeout here would tear down a live host.
+                // endSession() closes this channel, which unblocks the read.
+                ctl.channel().socket().setSoTimeout(0);
+            } catch (Exception ignored) { }
+            try {
+                String line;
+                while ((line = ctl.read()) != null) {
+                    if (line.startsWith("ABORT")) break;
+                }
+            } catch (Exception ignored) {
+            }
+            if (endedLocally || cancelled.get()) return;
+            sessionKept = false;
+            RemoteFiles.Host h = remoteHost;
+            remoteHost = null;
+            if (h != null) h.stop();
+            AppLog.i("remote", "对方已断开，远程会话结束");
+            try { listener.onState("remote-ended", "对方已断开连接"); }
+            catch (RuntimeException ignored) { }
+        }
+
+        /** Ends the kept session: closes our remote host and the control link. */
+        public void endSession() {
+            endedLocally = true;
+            sessionKept = false;
+            RemoteFiles.Host h = remoteHost;
+            remoteHost = null;
+            if (h != null) h.stop();
+            LineChannel c = ctlChannel;
+            if (c != null) {
+                try { c.send("ABORT"); } catch (Exception ignored) { }
+                c.close();
+            }
+        }
         public String failure() { return failure; }
         public long total() {
             long t = 0;
@@ -901,7 +1082,7 @@ public final class TransferEngine {
                 ctl = new LineChannel(s);
                 ctlChannel = ctl;
                 String manual = (code == null || code.trim().isEmpty()) ? "-" : code.trim();
-                ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual);
+                ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual + " R1");
                 listener.onState("connecting", "已连接，等待发送端批准…");
                 String head = ctl.readRequired();
                 if (head.startsWith("ERR")) {
@@ -917,6 +1098,22 @@ public final class TransferEngine {
                 if (!isHex(token, 32)) throw new IOException("会话令牌格式无效");
 
                 String dirsLine = ctl.readRequired();
+                if (dirsLine.startsWith("REMOTE ")) {
+                    // Sender's remote host lives on the share listener itself.
+                    String[] rp = dirsLine.split(" ");
+                    if (rp.length >= 4) {
+                        boolean en = "1".equals(rp[1]);
+                        int lvl = 0;
+                        try { lvl = Integer.parseInt(rp[2]); }
+                        catch (NumberFormatException ignored) { }
+                        peerRemote = new RemoteFiles.Peer(host, port, token, lvl,
+                                Fmt.unescape(rp[3]), en, senderName);
+                        AppLog.i("remote", "对方远程文件"
+                                + (en ? "已开放 · " + RemoteFs.scopeLabel(lvl)
+                                      : "未开放（对方关闭了允许远程访问）"));
+                    }
+                    dirsLine = ctl.readRequired();
+                }
                 if (!dirsLine.startsWith("DIRS ")) throw new IOException("目录清单头错误");
                 int dirCount = parseCount(dirsLine.substring(5), "目录数无效");
                 if (dirCount < 0 || dirCount > 200000) throw new IOException("目录条目过多");
@@ -934,7 +1131,15 @@ public final class TransferEngine {
                 if (!countLine.startsWith("COUNT ")) throw new IOException("清单头错误");
                 int count = parseCount(countLine.substring(6), "清单条目数无效");
                 if (count < 0 || count > 200000) throw new IOException("清单条目过多");
-                if (count == 0 && dirs.isEmpty()) throw new IOException("分享清单为空");
+                if (count == 0 && dirs.isEmpty()
+                        && (peerRemote == null || !peerRemote.enabled)) {
+                    // A "connect only" session carries no files by design; the
+                    // only value it can have is remote access, so say which of
+                    // the two reasons applied instead of "empty manifest".
+                    throw new IOException(peerRemote == null
+                            ? "对方版本不支持远程文件，且本次没有选择任何文件"
+                            : "对方已关闭「允许远程访问」，本次连接没有可传输的内容");
+                }
                 Set<String> seenRel = new HashSet<>();
                 long totalBytes = 0;
                 for (int i = 0; i < count; i++) {
@@ -978,6 +1183,26 @@ public final class TransferEngine {
                 if (!saveDir.isDirectory() && !saveDir.mkdirs()) throw new IOException("无法创建保存目录");
                 if (verifier == null) createManifestDirs();
                 ctl.send("ACCEPT " + Fmt.escape(saveDir.getAbsolutePath()));
+                // Advertise our own remote host so the sender can browse us
+                // back. Old senders ignore unknown control lines.
+                RemoteFiles.Provider rp = remoteProvider;
+                if (rp != null) {
+                    try {
+                        if (rp.enabled()) {
+                            RemoteFiles.Host h = new RemoteFiles.Host(rp, host, senderName);
+                            int rport = h.start();
+                            remoteHost = h;
+                            ctl.send("REMOTE " + rport + " " + h.token() + " 1 "
+                                    + rp.level() + " "
+                                    + Fmt.escape(RemoteFs.scopeLabel(rp.level())));
+                        } else {
+                            ctl.send("REMOTE 0 - 0 " + rp.level() + " "
+                                    + Fmt.escape(RemoteFs.scopeLabel(rp.level())));
+                        }
+                    } catch (Exception e) {
+                        AppLog.w("remote", "本机远程服务启动失败: " + e.getMessage());
+                    }
+                }
 
                 listener.onState("transferring", "正在接收");
                 long t0 = System.nanoTime();
@@ -1000,11 +1225,17 @@ public final class TransferEngine {
                 }
                 if (ok) {
                     ctl.send("FINISH");
+                    if (peerRemote != null && peerRemote.enabled
+                            && remoteProvider != null && remoteProvider.enabled()) {
+                        sessionKept = true;
+                        AppLog.i("remote", "会话保持连接，可互相远程浏览文件");
+                    }
                     long tot = total();
                     String msg = "完成 · " + items.size() + " 个文件 · " + Fmt.bytes(tot)
                             + (secs > 0.3 ? " · 平均 " + Fmt.speed(tot / secs) : "");
                     AppLog.i("recv", "接收完成 · " + msg);
                     listener.onFinished(true, msg);
+                    if (sessionKept) awaitRemoteEnd(ctl);
                 } else {
                     AppLog.e("recv", "部分文件校验失败: " + bad);
                     ctl.send("ERROR " + Fmt.escape("部分文件校验失败: " + bad));
@@ -1015,7 +1246,7 @@ public final class TransferEngine {
                 AppLog.e("recv", "接收失败: " + e.getMessage());
                 if (!cancelled.get()) listener.onFinished(false, "接收失败: " + e.getMessage());
             } finally {
-                if (ctl != null) ctl.close();
+                if (ctl != null && !sessionKept) ctl.close();
             }
         }
 

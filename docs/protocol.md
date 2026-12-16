@@ -80,3 +80,54 @@ Control reads: 30 s for the initial `HELLO`, 150 s waiting for
 `ACCEPT`/`REJECT` (receiver consent is capped at 120 s), unbounded while
 waiting for `DONE`/`FINISH`. The receiver allows 30 min for
 approval + manifest hashing. Range connections use a 30 s read timeout.
+
+## Remote file access (post-connection, 远程文件)
+
+Newer receivers append a capability flag to HELLO
+(`HELLO <tag> <name> <code|-> R1`). Only then may the sender add one line
+to the manifest preamble, right after `TOKEN`:
+
+```
+REMOTE <enabled 0|1> <level 0|1|2> <escaped scope label>
+```
+
+Older receivers never send `R1` and see the exact old byte stream; older
+senders never send `REMOTE`, and the receiver treats its absence as "peer
+needs an upgrade for remote browsing". After `ACCEPT` the receiver starts
+its own ephemeral remote listener and advertises it on the control
+channel (`REMOTE <port> <token> <enabled> <level> <escaped label>`), so
+access is symmetric: the sender serves remote commands on its share
+listener, the receiver on its advertised port. The approved session is
+kept alive after `FINISH` until either side ends it (`ABORT` / socket
+close); the beacon stops once the session is kept.
+
+Remote commands (one per connection, token + approved-IP checked):
+
+```
+RLIST <token> <escaped path>
+  -> ROK <level> <escaped label> <count> 0
+     ENTRY d|f|l <size> <mtime> <escaped name> <escaped path>  x count
+     END
+RSTAT <token> <escaped path>
+  -> ROK d|f <size> <mtime> <escaped path>
+RGET <token> <offset> <len> <escaped path>
+  -> OK <bytes> <file size>  then raw bytes (parallel ranges as usual)
+RPUT <token> <size> <sha256|-> <mtime> <escaped dir> <escaped name>
+  -> READY, client streams <size> bytes, then OK <escaped final path>
+Errors: ERR <code> <escaped message>
+  (not-approved / bad-token / bad-peer / remote-disabled / out-of-scope /
+   not-found / bad-offset / sha-mismatch / short / io)
+```
+
+Scope is the privilege level the hosting user picked before connecting —
+approval of the device is the consent, there is no per-item confirmation:
+normal = read shared storage, write only `Download/ShareBridge`; ADB =
+shell scope minus app-internal data; Root = whole device. Pseudo
+filesystems are never writable. Paths are lexically normalized and
+scope-checked before any file/shell access, upload names are cleaned to
+one segment, shell arguments are always quoted, and uploads never
+overwrite (collisions rename to `name (2).ext`). There is no remote
+delete/rename. A Settings master switch （允许远程访问， default on) can
+refuse all remote commands. Transport is still plaintext TCP: anyone who
+can sniff the LAN can read the token and contents, so treat the network
+as trusted.

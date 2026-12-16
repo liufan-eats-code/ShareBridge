@@ -103,6 +103,8 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 47;
     private static final int REQ_MEDIA = 48;
     private static final int REQ_MEDIA_UPGRADE = 49;
+    private static final int REQ_REMOTE_UPLOAD = 50;
+    private static final int REQ_REMOTE_UPLOAD_FOLDER = 51;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -297,6 +299,21 @@ public class MainActivity extends Activity {
         }
     };
 
+    // --- post-connection remote file access (远程文件) ---
+    private boolean allowRemote = true;
+    private RemoteFiles.Peer remotePeer;
+    private String remotePath = "/";
+    private List<RemoteFs.Entry> remoteEntries = new ArrayList<>();
+    private final java.util.Set<String> remoteSelected = new LinkedHashSet<>();
+    private String remoteFilter = "";
+    private int remoteGen;
+    private LinearLayout remoteListView;
+    private TextView remoteStatusText;
+    private final java.util.concurrent.atomic.AtomicBoolean remoteBusy =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean remoteCancel =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     private AiAssistant aiAssistant;
     /** Sources behind the AI file index, keyed by candidate id. */
     private final Map<Integer, Source> aiIndexSources = new LinkedHashMap<>();
@@ -373,6 +390,7 @@ public class MainActivity extends Activity {
         directPassword = prefs.getString("direct_custom_pass", "");
         if (directPassword == null) directPassword = "";
         selfTestEnabled = prefs.getBoolean("selftest_on", false);
+        allowRemote = prefs.getBoolean("allow_remote", true);
         selfTestMb = readLong("selftest_mb", 8L);
         // Old builds wrote multi-GB self-test payloads into internal cache,
         // which some systems count as app data; clear it on every cold start.
@@ -442,8 +460,8 @@ public class MainActivity extends Activity {
         super.onDestroy();
         stopScanCamera();
         stopDiscovery();
-        if (share != null) share.cancel();
-        if (pull != null) pull.cancel();
+        if (share != null) share.endSession();
+        if (pull != null) pull.endSession();
         leaveDirectReceiver();
         final DirectHotspot.Session session = directSession;
         directSession = null;
@@ -624,6 +642,65 @@ public class MainActivity extends Activity {
             }
         }
         return null;
+    }
+
+    /**
+     * What this device exposes to an approved peer for remote browsing.
+     * Scope follows the mode picked before connecting (send mode when we
+     * are the sender, receive mode when we are the receiver); the master
+     * switch can turn it off entirely.
+     */
+    private RemoteFiles.Provider remoteProvider(final boolean forSend) {
+        return new RemoteFiles.Provider() {
+            @Override public int level() {
+                return levelFor(forSend ? sendMode : recvMode);
+            }
+            @Override public PrivShell shell() {
+                PrivilegeMode mode = forSend ? sendMode : recvMode;
+                if (mode == PrivilegeMode.NORMAL) return null;
+                if (privShellError(mode) != null) return null;
+                return shellFor(mode);
+            }
+            @Override public boolean enabled() { return allowRemote; }
+            @Override public String deviceName() { return deviceName; }
+            @Override public File tempDir() {
+                File ext = getExternalFilesDir(null);
+                return new File(ext == null ? getFilesDir() : ext, "remote-tmp");
+            }
+        };
+    }
+
+    /** Peer remote host from whichever side of the session we are on. */
+    private RemoteFiles.Peer currentPeerRemote() {
+        if (pull != null && pull.peerRemote() != null) return pull.peerRemote();
+        if (share != null && share.peerRemote() != null) return share.peerRemote();
+        return null;
+    }
+
+    /**
+     * True only while the engine really keeps this session up. The old
+     * fallback (peer advertised + we allow remote + an engine object exists)
+     * was true for a failed transfer too, so a broken session still rendered
+     * "连接保持中" and skipped the direct-hotspot cleanup.
+     */
+    private boolean remoteSessionAlive() {
+        if (share != null && share.sessionKept()) return true;
+        return pull != null && pull.sessionKept();
+    }
+
+    /** Ends the kept session and all transport state tied to it. */
+    private void endRemoteSession() {
+        if (share != null) share.endSession();
+        if (pull != null) pull.endSession();
+        share = null;
+        pull = null;
+        remotePeer = null;
+        remoteSelected.clear();
+        stopDirectSenderAsync();
+        leaveDirectReceiver();
+        closeSendShell();
+        startDiscovery();
+        AppLog.i("remote", "远程会话已结束");
     }
 
     private void refreshScreen() {
@@ -1473,6 +1550,10 @@ public class MainActivity extends Activity {
         pickedScroll = null;
         pickedRows = null;
         pickedHeadText = null;
+        // The remote browser is rebuilt per page too; a stale non-null
+        // remoteListView would receive rows of a detached screen.
+        remoteListView = null;
+        remoteStatusText = null;
         content.removeAllViews();
         dial = null; segBar = null; speedText = null; etaText = null; phaseText = null;
         fileNowText = null; fileCountText = null; byteNowText = null; filePctText = null; fileBar = null;
@@ -1750,6 +1831,34 @@ public class MainActivity extends Activity {
         spec.addView(specRow("压缩", "不压缩，保留原始字节"));
         v.addView(spec);
 
+        // A kept session stays reachable from home; otherwise leaving the
+        // result screen stranded it with no way back (and no way to end it).
+        if (remoteSessionAlive()) {
+            v.addView(Ui.spacer(this, 18));
+            LinearLayout kept = Ui.card(this);
+            RemoteFiles.Peer peer = currentPeerRemote();
+            kept.addView(Ui.label(this, "远程文件连接中"));
+            kept.addView(Ui.spacer(this, 8));
+            kept.addView(Ui.text(this,
+                    "与 " + (peer == null ? "对端设备" : peer.deviceName)
+                            + " 的连接保持中，可继续互相浏览、下载、上传。",
+                    12, Theme.TEXT_DIM, Theme.body()));
+            kept.addView(Ui.spacer(this, 12));
+            TextView openKept = Ui.button(this, "打开远程文件",
+                    Theme.ACCENT, 0xFFFFFFFF);
+            openKept.setOnClickListener(x -> openRemoteBrowser());
+            Ui.press(openKept);
+            kept.addView(openKept);
+            kept.addView(Ui.spacer(this, 10));
+            TextView endKept = Ui.ghost(this, "结束会话（断开连接）");
+            endKept.setOnClickListener(x -> {
+                endRemoteSession();
+                showHome();
+            });
+            kept.addView(endKept);
+            v.addView(kept);
+        }
+
         v.addView(Ui.spacer(this, 14));
         TextView settingsBtn = Ui.ghost(this, "设置 · 连接数 / 自检");
         settingsBtn.setOnClickListener(x -> showSettings());
@@ -1951,6 +2060,19 @@ public class MainActivity extends Activity {
                 "自动策略：2 MB 以下 2 条，16 MB 以下 4 条，256 MB 以下 6 条，更大 8 条（不超过 CPU 核数，最多 12）。",
                 11, Theme.TEXT_MUTE, Theme.body()));
         v.addView(connCard);
+        v.addView(Ui.spacer(this, 12));
+        final java.util.concurrent.atomic.AtomicBoolean remoteOn =
+                new java.util.concurrent.atomic.AtomicBoolean(allowRemote);
+        v.addView(toggleRow("允许远程访问",
+                "连接成功并批准对方后，双方可互相浏览/下载/上传对应权限档位可访问的目录，"
+                        + "不再逐项确认。关掉则连接后也不开放，对方会看到被拒。",
+                allowRemote, remoteOn, new Runnable() {
+                    @Override public void run() {
+                        allowRemote = remoteOn.get();
+                        prefs.edit().putBoolean("allow_remote", allowRemote).apply();
+                        AppLog.i("remote", "允许远程访问 " + (allowRemote ? "开" : "关"));
+                    }
+                }));
 
         v.addView(Ui.spacer(this, 26));
         v.addView(Ui.text(this, "自检", 26, Theme.TEXT, Theme.display()));
@@ -3428,6 +3550,18 @@ public class MainActivity extends Activity {
             go.setOnClickListener(x -> startShare());
             Ui.press(go);
             v.addView(go);
+        } else {
+            v.addView(Ui.spacer(this, 14));
+            TextView connectOnly = Ui.button(this, "仅建立连接（远程文件）",
+                    Theme.ACCENT, 0xFFFFFFFF);
+            connectOnly.setOnClickListener(x -> startShare());
+            Ui.press(connectOnly);
+            v.addView(connectOnly);
+            v.addView(Ui.spacer(this, 8));
+            v.addView(Ui.text(this,
+                    "不选文件也可以先连接：批准对方后双方可互相浏览、下载、上传"
+                            + "对应权限档位可访问的目录。",
+                    11, Theme.TEXT_MUTE, Theme.body()));
         }
 
         v.addView(Ui.spacer(this, 22));
@@ -6009,6 +6143,11 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if ((req == REQ_REMOTE_UPLOAD || req == REQ_REMOTE_UPLOAD_FOLDER)
+                && res == RESULT_OK && data != null) {
+            handleRemoteUploadPick(req, data);
+            return;
+        }
         if ((req == REQ_SAVE_GLOBAL || req == REQ_SAVE_ONCE) && res == RESULT_OK && data != null) {
             applyPickedFolder(req, data);
             return;
@@ -6066,7 +6205,7 @@ public class MainActivity extends Activity {
     }
 
     private void startShare() {
-        if (picked.isEmpty() && pickedDirs.isEmpty()) return;
+        // Empty share is allowed: connect-only session for remote files.
         if (sendTransport.isDirect()) {
             String credError = directCredentialError();
             if (credError != null) {
@@ -6203,13 +6342,16 @@ public class MainActivity extends Activity {
     }
 
     private void beginShare() {
-        if (picked.isEmpty() && pickedDirs.isEmpty()) return;
+        // The kept session still owns TCP 47777 and the Direct hotspot; a new
+        // share would fail to bind while it lives.
+        if (remoteSessionAlive()) endRemoteSession();
         String code = Fmt.randomCode();
         TransferEngine.Share s;
         try {
             s = new TransferEngine.Share(new ArrayList<>(picked), deviceName, code,
                     TransferEngine.PORT, new ShareUi());
             s.setDirs(new ArrayList<>(pickedDirs));
+            s.setRemoteProvider(remoteProvider(true));
         } catch (Exception e) {
             toast("无法建立会话: " + e.getMessage());
             return;
@@ -6229,6 +6371,15 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 if ("peer-request".equals(phase)) {
                     showPeerApproval(detail);
+                    return;
+                }
+                if ("remote-ready".equals(phase)) {
+                    toast("对方远程文件已开放，可在传输页进入「远程文件」");
+                    return;
+                }
+                if ("remote-ended".equals(phase)) {
+                    toast("对方已断开，远程会话结束");
+                    if ("remote".equals(screen)) showHome();
                     return;
                 }
                 if (phaseText != null) phaseText.setText(detail);
@@ -6251,9 +6402,11 @@ public class MainActivity extends Activity {
         @Override public void onFinished(boolean ok, String msg) {
             ui.post(() -> {
                 lastResult = msg;
-                stopDirectSenderAsync();
-                closeSendShell();
-                startDiscovery();
+                if (!remoteSessionAlive()) {
+                    stopDirectSenderAsync();
+                    closeSendShell();
+                    startDiscovery();
+                }
                 showResult(ok, msg, false);
             });
         }
@@ -6704,6 +6857,7 @@ public class MainActivity extends Activity {
     }
 
     private void connect(String host, int port, String code, String senderName) {
+        if (remoteSessionAlive()) endRemoteSession();
         perTransferDir = null;
         pullRootTarget = null;
         pullStageDir = null;
@@ -6724,6 +6878,7 @@ public class MainActivity extends Activity {
             dest = resolveReceiveDir(null);
         }
         TransferEngine.Pull p = new TransferEngine.Pull(host, port, code, dest, deviceName, connSetting, new PullUi());
+        p.setRemoteProvider(remoteProvider(false));
         pull = p;
         pullThread = new Thread(p, "pull");
         pullThread.setDaemon(true);
@@ -6751,6 +6906,17 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 if ("confirm".equals(phase)) showConfirm();
                 else if ("transferring".equals(phase)) showTransfer(true);
+                // The sender ended a kept session. Without this branch the
+                // notice only reached whatever phaseText happened to be live,
+                // so a user sitting in the remote browser never found out.
+                else if ("remote-ended".equals(phase)) {
+                    toast("发送端已断开，远程会话结束");
+                    if ("remote".equals(screen)) showHome();
+                    else refreshScreen();
+                }
+                else if ("remote-ready".equals(phase)) {
+                    if (phaseText != null) phaseText.setText(detail);
+                }
                 else if (phaseText != null) phaseText.setText(detail);
                 else if ("connecting".equals(phase) && dial == null && pull != null
                         && !pull.manifestReady()) { /* keep connecting screen */ }
@@ -6779,7 +6945,7 @@ public class MainActivity extends Activity {
                 }
                 qrHostsLeft.clear();
                 lastResult = msg;
-                leaveDirectReceiver();
+                if (!remoteSessionAlive()) leaveDirectReceiver();
                 if (ok && pullBundleRestoreActive && pullStageDir != null) {
                     restoreAppBundles(msg);
                     return;
@@ -7626,6 +7792,12 @@ public class MainActivity extends Activity {
         v.addView(files);
 
         v.addView(Ui.spacer(this, 26));
+        TextView remoteBtn = Ui.button(this, "远程文件（浏览对方目录）",
+                Theme.ACCENT, 0xFFFFFFFF);
+        remoteBtn.setOnClickListener(x -> openRemoteBrowser());
+        Ui.press(remoteBtn);
+        v.addView(remoteBtn);
+        v.addView(Ui.spacer(this, 10));
         TextView cancel = Ui.ghost(this, receiving ? "取消接收" : "取消发送");
         cancel.setOnClickListener(x -> {
             if (receiving && pull != null) pull.cancel();
@@ -7716,8 +7888,11 @@ public class MainActivity extends Activity {
 
     private void showResult(boolean ok, String msg, boolean receiving) {
         stopTicker();
-        stopDirectSenderAsync();
-        leaveDirectReceiver();
+        boolean keepRemote = remoteSessionAlive();
+        if (!keepRemote) {
+            stopDirectSenderAsync();
+            leaveDirectReceiver();
+        }
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header(ok ? "完成" : "已结束", this::showHome));
@@ -7754,14 +7929,44 @@ public class MainActivity extends Activity {
             v.addView(where);
         }
 
+        if (keepRemote) {
+            v.addView(Ui.spacer(this, 18));
+            LinearLayout remoteCard = Ui.card(this);
+            remoteCard.addView(Ui.label(this, "远程文件"));
+            remoteCard.addView(Ui.spacer(this, 8));
+            RemoteFiles.Peer peer = currentPeerRemote();
+            remoteCard.addView(Ui.text(this,
+                    "连接保持中：可互相浏览、下载、上传对方"
+                            + (peer == null ? "" : "（" + peer.label + "）")
+                            + "可访问的目录，不再逐项确认。",
+                    12, Theme.TEXT_DIM, Theme.body()));
+            remoteCard.addView(Ui.spacer(this, 12));
+            TextView openRemote = Ui.button(this, "打开远程文件",
+                    Theme.ACCENT, 0xFFFFFFFF);
+            openRemote.setOnClickListener(x -> openRemoteBrowser());
+            Ui.press(openRemote);
+            remoteCard.addView(openRemote);
+            remoteCard.addView(Ui.spacer(this, 10));
+            TextView endBtn = Ui.ghost(this, "结束会话（断开连接）");
+            endBtn.setOnClickListener(x -> {
+                endRemoteSession();
+                showHome();
+            });
+            remoteCard.addView(endBtn);
+            v.addView(remoteCard);
+        }
+
         v.addView(Ui.spacer(this, 30));
-        TextView again = Ui.button(this, "返回首页", Theme.SURFACE_HI, Theme.TEXT);
+        TextView again = Ui.button(this, keepRemote ? "返回首页（保持连接）" : "返回首页",
+                Theme.SURFACE_HI, Theme.TEXT);
         again.setOnClickListener(x -> showHome());
         Ui.press(again);
         v.addView(again);
 
-        share = null;
-        pull = null;
+        if (!keepRemote) {
+            share = null;
+            pull = null;
+        }
         swap(v);
     }
 
@@ -7849,6 +8054,479 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    // -------------------------------------------------------- remote files
+
+    /**
+     * Opens the remote browser for the approved peer. Available once the
+     * peer advertised its remote host (sender: after ACCEPT; receiver:
+     * right after the manifest, approval already happened).
+     */
+    private void openRemoteBrowser() {
+        RemoteFiles.Peer peer = currentPeerRemote();
+        if (peer == null) {
+            toast("连接建立后即可远程浏览（等待对方开放）");
+            return;
+        }
+        if (!peer.enabled) {
+            toast("对方已关闭「允许远程访问」");
+            return;
+        }
+        // No local allowRemote check here: that switch governs inbound access.
+        // Outbound browsing is gated by the peer's own flag (peer.enabled).
+        remotePeer = peer;
+        remotePath = RemoteFs.homePath(peer.level);
+        remoteSelected.clear();
+        remoteFilter = "";
+        showRemoteBrowser();
+        loadRemoteDir(remotePath);
+    }
+
+    private void showRemoteBrowser() {
+        screen = "remote";
+        stopTicker();
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("远程文件", () -> {
+            // Back keeps the session; result/home still offer ending it.
+            if (share != null || pull != null) showResult(true,
+                    lastResult == null ? "连接保持中" : lastResult, pull != null);
+            else showHome();
+        }));
+        v.addView(Ui.spacer(this, 14));
+        RemoteFiles.Peer peer = remotePeer;
+        v.addView(Ui.text(this, peer == null ? "对方设备" : peer.deviceName,
+                22, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 4));
+        v.addView(Ui.text(this, peer == null ? "" : "对方" + peer.label
+                        + " · 连接后免确认，上传不覆盖同名文件",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 12));
+
+        // Breadcrumbs
+        HorizontalScrollView crumbScroll = new HorizontalScrollView(this);
+        crumbScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout crumbs = Ui.row(this);
+        List<String> parts = RemoteFs.breadcrumbs(remotePath);
+        for (int i = 0; i < parts.size(); i++) {
+            final String target = parts.get(i);
+            String label = "/".equals(target) ? "根目录"
+                    : target.substring(target.lastIndexOf('/') + 1);
+            TextView chip = Ui.chip(this, label,
+                    i == parts.size() - 1 ? Theme.ACCENT : Theme.SURFACE_HI);
+            chip.setClickable(true);
+            chip.setOnClickListener(x -> {
+                remotePath = target;
+                remoteSelected.clear();
+                showRemoteBrowser();
+                loadRemoteDir(target);
+            });
+            crumbs.addView(chip);
+            if (i < parts.size() - 1) crumbs.addView(Ui.hspacer(this, 6));
+        }
+        crumbScroll.addView(crumbs);
+        v.addView(crumbScroll);
+        v.addView(Ui.spacer(this, 8));
+        TextView pathText = Ui.mono(this, remotePath, 11, Theme.TEXT_MUTE);
+        pathText.setTextIsSelectable(true);
+        v.addView(pathText);
+        v.addView(Ui.spacer(this, 12));
+
+        EditText search = new EditText(this);
+        search.setHint("搜索当前目录");
+        search.setHintTextColor(Theme.TEXT_MUTE);
+        search.setTextColor(Theme.TEXT);
+        search.setTextSize(14);
+        search.setSingleLine(true);
+        search.setText(remoteFilter);
+        search.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int pad = Theme.dp(this, 12);
+        search.setPadding(pad, pad, pad, pad);
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                remoteFilter = s.toString();
+                renderRemoteRows();
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        v.addView(search);
+        v.addView(Ui.spacer(this, 12));
+
+        LinearLayout actions = Ui.row(this);
+        TextView up = Ui.ghost(this, "上一级");
+        up.setOnClickListener(x -> {
+            String parent = RemoteFs.parentOf(remotePath);
+            if (parent == null || (remotePeer != null && remotePeer.level <= 0
+                    && !RemoteFs.isWithin(RemoteFs.SHARED_ROOT, parent))) {
+                toast("已经是可访问范围的根目录");
+                return;
+            }
+            remotePath = parent;
+            remoteSelected.clear();
+            showRemoteBrowser();
+            loadRemoteDir(parent);
+        });
+        actions.addView(up, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(Ui.hspacer(this, 8));
+        TextView refresh = Ui.ghost(this, "刷新");
+        refresh.setOnClickListener(x -> loadRemoteDir(remotePath));
+        actions.addView(refresh, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(Ui.hspacer(this, 8));
+        TextView upload = Ui.button(this, "上传到此目录", Theme.ACCENT, 0xFFFFFFFF);
+        upload.setOnClickListener(x -> showRemoteUploadChoice());
+        Ui.press(upload);
+        actions.addView(upload, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
+        v.addView(actions);
+        v.addView(Ui.spacer(this, 12));
+
+        remoteStatusText = Ui.mono(this, "", 11, Theme.TEXT_DIM);
+        v.addView(remoteStatusText);
+        v.addView(Ui.spacer(this, 8));
+
+        LinearLayout card = Ui.card(this);
+        remoteListView = Ui.column(this);
+        card.addView(remoteListView);
+        v.addView(card);
+        renderRemoteRows();
+
+        v.addView(Ui.spacer(this, 16));
+        TextView download = Ui.button(this, "下载已选", Theme.ACCENT, 0xFFFFFFFF);
+        download.setOnClickListener(x -> downloadRemoteSelected());
+        Ui.press(download);
+        v.addView(download);
+        v.addView(Ui.spacer(this, 10));
+        TextView cancelBtn = Ui.ghost(this, "取消当前传输");
+        cancelBtn.setOnClickListener(x -> {
+            remoteCancel.set(true);
+            toast("正在取消…");
+        });
+        v.addView(cancelBtn);
+        v.addView(Ui.spacer(this, 10));
+        TextView endBtn = Ui.ghost(this, "结束会话（断开连接）");
+        endBtn.setOnClickListener(x -> {
+            endRemoteSession();
+            showHome();
+        });
+        v.addView(endBtn);
+
+        swap(v);
+    }
+
+    private void setRemoteStatus(String text) {
+        ui.post(() -> {
+            if (remoteStatusText != null) remoteStatusText.setText(text);
+        });
+    }
+
+    private void loadRemoteDir(final String path) {
+        final RemoteFiles.Peer peer = remotePeer;
+        if (peer == null) return;
+        final int gen = ++remoteGen;
+        setRemoteStatus("正在读取 " + path + " …");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    RemoteFiles.ListResult r = RemoteFiles.list(peer, path);
+                    ui.post(() -> {
+                        if (gen != remoteGen || !"remote".equals(screen)) return;
+                        remoteEntries = r.entries;
+                        remotePath = path;
+                        setRemoteStatus(r.entries.size() + " 项 · 对方" + r.label);
+                        renderRemoteRows();
+                    });
+                } catch (final Exception e) {
+                    ui.post(() -> {
+                        if (gen != remoteGen) return;
+                        setRemoteStatus("读取失败：" + e.getMessage());
+                        toast("远程目录读取失败：" + e.getMessage());
+                    });
+                }
+            }
+        }, "remote-list").start();
+    }
+
+    private void renderRemoteRows() {
+        if (remoteListView == null) return;
+        remoteListView.removeAllViews();
+        String filter = remoteFilter == null ? "" : remoteFilter.trim().toLowerCase();
+        List<RemoteFs.Entry> shown = new ArrayList<>();
+        for (RemoteFs.Entry e : remoteEntries) {
+            if (filter.isEmpty() || e.name.toLowerCase().contains(filter)) shown.add(e);
+        }
+        if (shown.isEmpty()) {
+            TextView empty = Ui.text(this,
+                    remoteEntries.isEmpty() ? "（空目录或尚未加载）" : "没有匹配项",
+                    13, Theme.TEXT_MUTE, Theme.body());
+            empty.setPadding(0, Theme.dp(this, 10), 0, Theme.dp(this, 10));
+            remoteListView.addView(empty);
+            return;
+        }
+        int cap = Math.min(shown.size(), 300);
+        for (int i = 0; i < cap; i++) {
+            final RemoteFs.Entry e = shown.get(i);
+            LinearLayout r = Ui.row(this);
+            r.setPadding(0, Theme.dp(this, 9), 0, Theme.dp(this, 9));
+            final boolean selected = remoteSelected.contains(e.path);
+            TextView check = Ui.text(this, e.isDir ? "▸" : (selected ? "☑" : "☐"),
+                    16, selected ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE, Theme.body());
+            check.setPadding(0, 0, Theme.dp(this, 10), 0);
+            check.setClickable(!e.isDir);
+            check.setOnClickListener(x -> {
+                if (remoteSelected.contains(e.path)) remoteSelected.remove(e.path);
+                else remoteSelected.add(e.path);
+                renderRemoteRows();
+            });
+            r.addView(check);
+            TextView icon = Ui.chip(this, e.isDir ? "目录" : fileExtLabel(e.name),
+                    e.isDir ? Theme.PASTEL_SAGE : Theme.SURFACE_HI);
+            r.addView(icon);
+            r.addView(Ui.hspacer(this, 10));
+            LinearLayout col = Ui.column(this);
+            TextView name = Ui.text(this, e.name + (e.isLink ? "  ↗" : ""),
+                    14, Theme.TEXT, Theme.body());
+            name.setMaxLines(1);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            col.addView(name);
+            String meta = e.isDir ? "目录"
+                    : Fmt.bytes(e.size) + (e.mtime > 0
+                            ? " · " + new java.text.SimpleDateFormat(
+                                    "yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+                                    .format(new java.util.Date(e.mtime)) : "");
+            col.addView(Ui.mono(this, meta, 11, Theme.TEXT_MUTE));
+            r.addView(col, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            r.setClickable(true);
+            r.setOnClickListener(x -> {
+                if (e.isDir) {
+                    remotePath = e.path;
+                    remoteSelected.clear();
+                    showRemoteBrowser();
+                    loadRemoteDir(e.path);
+                } else {
+                    List<RemoteFs.Entry> one = new ArrayList<>();
+                    one.add(e);
+                    downloadRemoteEntries(one);
+                }
+            });
+            remoteListView.addView(r);
+            if (i < cap - 1) remoteListView.addView(Ui.hairline(this, Theme.LINE_SOFT));
+        }
+        if (shown.size() > cap) {
+            TextView more = Ui.mono(this,
+                    "仅显示前 " + cap + " 项，用搜索缩小范围（共 " + shown.size() + " 项）",
+                    11, Theme.TEXT_MUTE);
+            more.setPadding(0, Theme.dp(this, 10), 0, Theme.dp(this, 4));
+            remoteListView.addView(more);
+        }
+        if (!remoteSelected.isEmpty()) {
+            setRemoteStatus("已选 " + remoteSelected.size() + " 个文件，点「下载已选」");
+        }
+    }
+
+    private static String fileExtLabel(String name) {
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot == name.length() - 1) return "文件";
+        String ext = name.substring(dot + 1).toUpperCase();
+        return ext.length() > 5 ? ext.substring(0, 5) : ext;
+    }
+
+    private void downloadRemoteSelected() {
+        List<RemoteFs.Entry> sel = new ArrayList<>();
+        for (RemoteFs.Entry e : remoteEntries) {
+            if (!e.isDir && remoteSelected.contains(e.path)) sel.add(e);
+        }
+        if (sel.isEmpty()) {
+            toast("先勾选要下载的文件（点文件可直接下载单个）");
+            return;
+        }
+        downloadRemoteEntries(sel);
+    }
+
+    private void downloadRemoteEntries(final List<RemoteFs.Entry> entries) {
+        final RemoteFiles.Peer peer = remotePeer;
+        if (peer == null) return;
+        if (!remoteBusy.compareAndSet(false, true)) {
+            toast("已有远程传输在进行");
+            return;
+        }
+        remoteCancel.set(false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                int ok = 0;
+                String firstError = null;
+                File destDir = new File(resolveReceiveDir(null),
+                        "Remote/" + (RemoteFs.cleanName(peer.deviceName) == null
+                                ? "peer" : RemoteFs.cleanName(peer.deviceName)));
+                for (final RemoteFs.Entry e : entries) {
+                    if (remoteCancel.get()) break;
+                    try {
+                        setRemoteStatus("下载 " + e.name + " …");
+                        RemoteFiles.download(peer, e, destDir,
+                                new RemoteFiles.Progress() {
+                                    @Override public void onProgress(
+                                            long done, long total, double bps) {
+                                        setRemoteStatus("下载 " + e.name + " · "
+                                                + Fmt.pct(done, total) + " · "
+                                                + Fmt.speed(bps));
+                                    }
+                                }, remoteCancel);
+                        ok++;
+                    } catch (Exception ex) {
+                        if (firstError == null) firstError = ex.getMessage();
+                    }
+                }
+                final int fOk = ok;
+                final String fErr = firstError;
+                final String destPath = destDir.getAbsolutePath();
+                remoteBusy.set(false);
+                ui.post(() -> {
+                    remoteSelected.clear();
+                    renderRemoteRows();
+                    if (fErr == null && !remoteCancel.get()) {
+                        setRemoteStatus("已下载 " + fOk + " 个文件到 " + destPath);
+                        toast("下载完成 · " + fOk + " 个文件");
+                    } else {
+                        setRemoteStatus("下载 " + fOk + "/" + entries.size()
+                                + (fErr == null ? "（已取消）" : " · " + fErr));
+                        toast("下载未全部完成：" + (fErr == null ? "已取消" : fErr));
+                    }
+                });
+            }
+        }, "remote-download").start();
+    }
+
+    private void showRemoteUploadChoice() {
+        new AlertDialog.Builder(this)
+                .setTitle("上传到对方 " + remotePath)
+                .setItems(new CharSequence[]{"选择文件", "选择文件夹"},
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int which) {
+                                try {
+                                    if (which == 0) {
+                                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                                        i.addCategory(Intent.CATEGORY_OPENABLE);
+                                        i.setType("*/*");
+                                        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                                        startActivityForResult(i, REQ_REMOTE_UPLOAD);
+                                    } else {
+                                        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                                        startActivityForResult(i, REQ_REMOTE_UPLOAD_FOLDER);
+                                    }
+                                } catch (Exception e) {
+                                    toast("没有可用的文件选择器");
+                                }
+                            }
+                        })
+                .show();
+    }
+
+    private void handleRemoteUploadPick(int req, Intent data) {
+        final RemoteFiles.Peer peer = remotePeer;
+        if (peer == null) {
+            toast("远程会话已结束");
+            return;
+        }
+        final String targetDir = remotePath;
+        if (req == REQ_REMOTE_UPLOAD_FOLDER) {
+            final Uri tree = data.getData();
+            if (tree == null) return;
+            try {
+                getContentResolver().takePersistableUriPermission(tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) { }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        FolderExpander.Result r =
+                                FolderExpander.expandTree(getContentResolver(), tree);
+                        uploadRemoteSources(peer, r.sources, targetDir);
+                    } catch (final Exception e) {
+                        ui.post(() -> toast("展开文件夹失败：" + e.getMessage()));
+                    }
+                }
+            }, "remote-upload-expand").start();
+            return;
+        }
+        final List<Source> sources = new ArrayList<>();
+        try {
+            if (data.getClipData() != null) {
+                int n = data.getClipData().getItemCount();
+                for (int i = 0; i < n; i++) {
+                    sources.add(new Source.FromUri(getContentResolver(),
+                            data.getClipData().getItemAt(i).getUri()));
+                }
+            } else if (data.getData() != null) {
+                sources.add(new Source.FromUri(getContentResolver(), data.getData()));
+            }
+        } catch (Exception e) {
+            toast("无法读取所选文件");
+            return;
+        }
+        if (sources.isEmpty()) {
+            toast("没有选中任何文件");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                uploadRemoteSources(peer, sources, targetDir);
+            }
+        }, "remote-upload").start();
+    }
+
+    /** Uploads sources preserving folder rel paths under the target dir. */
+    private void uploadRemoteSources(final RemoteFiles.Peer peer,
+                                     final List<Source> sources,
+                                     final String targetDir) {
+        if (!remoteBusy.compareAndSet(false, true)) {
+            ui.post(() -> toast("已有远程传输在进行"));
+            return;
+        }
+        remoteCancel.set(false);
+        int ok = 0;
+        String firstError = null;
+        for (final Source src : sources) {
+            if (remoteCancel.get()) break;
+            try {
+                String rel = src.relPath();
+                String parent = "";
+                int slash = rel.lastIndexOf('/');
+                if (slash > 0) parent = rel.substring(0, slash);
+                String dir = parent.isEmpty() ? targetDir
+                        : ("/".equals(targetDir) ? "/" + parent
+                                : targetDir + "/" + parent);
+                setRemoteStatus("上传 " + src.name() + " …");
+                RemoteFiles.upload(peer, src, dir, new RemoteFiles.Progress() {
+                    @Override public void onProgress(long done, long total, double bps) {
+                        setRemoteStatus("上传 " + src.name() + " · "
+                                + Fmt.pct(done, total) + " · " + Fmt.speed(bps));
+                    }
+                }, remoteCancel);
+                ok++;
+            } catch (Exception e) {
+                if (firstError == null) firstError = e.getMessage();
+            }
+        }
+        final int fOk = ok;
+        final String fErr = firstError;
+        remoteBusy.set(false);
+        ui.post(() -> {
+            if (fErr == null && !remoteCancel.get()) {
+                setRemoteStatus("已上传 " + fOk + " 个文件到对方 " + targetDir);
+                toast("上传完成 · " + fOk + " 个文件");
+            } else {
+                setRemoteStatus("上传 " + fOk + "/" + sources.size()
+                        + (fErr == null ? "（已取消）" : " · " + fErr));
+                toast("上传未全部完成：" + (fErr == null ? "已取消" : fErr));
+            }
+            if ("remote".equals(screen)) loadRemoteDir(remotePath);
+        });
+    }
 
     // ------------------------------------------------------------ QR connect
 

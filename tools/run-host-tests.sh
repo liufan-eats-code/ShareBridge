@@ -53,7 +53,8 @@ fi
     tests/host/DirectConfigTest.java tests/host/AdbSourceTest.java \
     tests/host/AppLogTest.java \
     tests/host/ConnectQrTest.java tests/host/MediaLibraryTest.java \
-    tests/host/AiClientTest.java tests/host/AiToolsTest.java
+    tests/host/AiClientTest.java tests/host/AiToolsTest.java \
+    tests/host/RemoteFsTest.java
 
 echo "== run RootBrowser parse tests (no network)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" RootBrowserParseTest
@@ -81,5 +82,7 @@ echo "== run AiClient tests (no network, mock payloads)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" AiClientTest
 echo "== run AiTools/AiHistory tests (no network, mock payloads)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" com.sharebridge.app.AiToolsTest
+echo "== run RemoteFs tests (no network)"
+LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" com.sharebridge.app.RemoteFsTest
 echo "== run loopback tests (needs outbound TCP to 127.0.0.1)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" HostTest
