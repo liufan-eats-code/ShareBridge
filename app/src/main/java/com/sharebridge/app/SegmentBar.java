@@ -38,9 +38,17 @@ public final class SegmentBar extends View {
 
     public SegmentBar(Context c) {
         super(c);
-        bg.setColor(0xFF16202C);
+        bg.setColor(Theme.SURFACE_HI);
         fg.setColor(Theme.ACCENT);
         hi.setColor(Theme.GREEN);
+    }
+
+    /** Recolor for placement on the near-black sheet. */
+    public void setOnDark(boolean dark) {
+        bg.setColor(dark ? Theme.DARK_LINE : Theme.SURFACE_HI);
+        fg.setColor(dark ? Theme.NEON : Theme.ACCENT);
+        hi.setColor(dark ? Theme.NEON : Theme.GREEN);
+        invalidate();
     }
 
     public void setProgress(float p) {

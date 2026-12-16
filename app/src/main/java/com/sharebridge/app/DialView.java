@@ -25,7 +25,7 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.view.View;
 
-/** Dual-ring progress dial with a live speed sparkline underneath. */
+/** Dual-ring progress dial on the dark sheet with a live speed sparkline underneath. */
 public final class DialView extends View {
 
     private final Paint ringBg = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -49,32 +49,32 @@ public final class DialView extends View {
         super(c);
         ringBg.setStyle(Paint.Style.STROKE);
         ringBg.setStrokeWidth(Theme.dp(c, 10));
-        ringBg.setColor(0xFF161E29);
+        ringBg.setColor(Theme.DARK_LINE);
         ringBg.setStrokeCap(Paint.Cap.ROUND);
 
         ringFg.setStyle(Paint.Style.STROKE);
         ringFg.setStrokeWidth(Theme.dp(c, 10));
         ringFg.setStrokeCap(Paint.Cap.ROUND);
-        ringFg.setColor(Theme.ACCENT);
+        ringFg.setColor(Theme.NEON);
 
         arcGlow.setStyle(Paint.Style.STROKE);
         arcGlow.setStrokeWidth(Theme.dp(c, 18));
         arcGlow.setStrokeCap(Paint.Cap.ROUND);
-        arcGlow.setColor(0x334C8DFF);
+        arcGlow.setColor(0x2EA6E82E);
 
         spark.setStyle(Paint.Style.STROKE);
         spark.setStrokeWidth(Theme.dp(c, 2));
-        spark.setColor(0xFF3E6FA8);
+        spark.setColor(Theme.NEON);
         spark.setStrokeCap(Paint.Cap.ROUND);
         spark.setStrokeJoin(Paint.Join.ROUND);
 
         sparkFill.setStyle(Paint.Style.FILL);
 
-        label.setColor(Theme.TEXT);
+        label.setColor(Theme.DARK_TEXT);
         label.setTextAlign(Paint.Align.CENTER);
         label.setTypeface(Theme.display());
 
-        sub.setColor(Theme.TEXT_MUTE);
+        sub.setColor(Theme.DARK_DIM);
         sub.setTextAlign(Paint.Align.CENTER);
         sub.setTypeface(Theme.mono());
     }
@@ -146,7 +146,7 @@ public final class DialView extends View {
             fill.lineTo(sparkBox.left, sparkBox.bottom);
             fill.close();
             sparkFill.setShader(new LinearGradient(0, sparkBox.top, 0, sparkBox.bottom,
-                    0x334C8DFF, 0x004C8DFF, Shader.TileMode.CLAMP));
+                    0x2EA6E82E, 0x00A6E82E, Shader.TileMode.CLAMP));
             c.drawPath(fill, sparkFill);
             sparkFill.setShader(null);
             c.drawPath(p, spark);

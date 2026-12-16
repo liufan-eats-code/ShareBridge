@@ -25,6 +25,7 @@ import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -71,7 +72,7 @@ public final class Fmt {
         StringBuilder b = new StringBuilder(s.length() + 8);
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '%' || c == ' ' || c == '\n' || c == '\r' || c == '\t' || c < 0x20) {
+            if (c == '%' || c == ' ' || c == '|' || c == '\n' || c == '\r' || c == '\t' || c < 0x20) {
                 b.append('%').append(String.format(Locale.US, "%02X", (int) c));
             } else {
                 b.append(c);
@@ -176,6 +177,90 @@ public final class Fmt {
         }
     }
 
+    /** One IPv4 interface address with its broadcast, for beacon fan-out. */
+    public static final class IfaceAddr {
+        public final String name;
+        public final String ip;
+        public final int prefixLen;
+        public final String broadcast;
+        IfaceAddr(String name, String ip, int prefixLen, String broadcast) {
+            this.name = name; this.ip = ip;
+            this.prefixLen = prefixLen; this.broadcast = broadcast;
+        }
+    }
+
+    private static boolean skipInterface(String nm) {
+        return nm == null || nm.startsWith("tun") || nm.startsWith("tap")
+                || nm.startsWith("rmnet") || nm.startsWith("dummy")
+                || nm.startsWith("ip6") || nm.startsWith("sit")
+                || nm.startsWith("gre") || nm.startsWith("ifb")
+                || nm.startsWith("erspan") || nm.startsWith("miw")
+                || nm.startsWith("r_rmnet");
+    }
+
+    /** All usable IPv4 interface addresses (Wi-Fi, hotspot AP, p2p, eth). */
+    public static List<IfaceAddr> interfaceIpv4s() {
+        List<IfaceAddr> out = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface nif = ifs.nextElement();
+                if (!nif.isUp() || nif.isLoopback() || skipInterface(nif.getName())) continue;
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    InetAddress a = ia.getAddress();
+                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                    String ip = a.getHostAddress();
+                    if (ip == null || ip.startsWith("169.254.")) continue;
+                    int prefix = ia.getNetworkPrefixLength();
+                    InetAddress bc = ia.getBroadcast();
+                    String bcs = bc != null ? bc.getHostAddress()
+                            : DirectConfig.broadcastOf(ip, prefix);
+                    out.add(new IfaceAddr(nif.getName(), ip, prefix, bcs));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /**
+     * Broadcast targets for the discovery beacon: every interface's subnet
+     * broadcast plus the limited broadcast. Covers the hotspot subnet in
+     * Direct mode, where the "primary" interface may still be the old LAN.
+     */
+    public static List<InetAddress> allBroadcasts() {
+        java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+        List<InetAddress> out = new ArrayList<>();
+        for (IfaceAddr ia : interfaceIpv4s()) {
+            if (ia.broadcast != null && seen.add(ia.broadcast)) {
+                try { out.add(InetAddress.getByName(ia.broadcast)); }
+                catch (Exception ignored) { }
+            }
+        }
+        try {
+            InetAddress limited = InetAddress.getByName("255.255.255.255");
+            if (seen.add("255.255.255.255")) out.add(limited);
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** Hotspot/AP interface IPv4 (ap*, p2p*, wlan1+), or null. */
+    public static String hotspotIpv4() {
+        String fallback = null;
+        for (IfaceAddr ia : interfaceIpv4s()) {
+            String nm = ia.name;
+            if (nm.startsWith("ap") || nm.startsWith("p2p")
+                    || nm.startsWith("softap") || nm.startsWith("swlan")) {
+                return ia.ip;
+            }
+            if (nm.startsWith("wlan") && !"wlan0".equals(nm) && fallback == null) {
+                fallback = ia.ip;
+            }
+        }
+        return fallback;
+    }
+
     public static InetAddress subnetBroadcast(String ipv4) {
         // Uses /24 as the practical default for phone hotspots and home LANs.
         try {
@@ -210,9 +295,15 @@ public final class Fmt {
     }
 
     public static String randomCode() {
-        java.util.Random r = new java.util.Random();
-        int n = 100000 + r.nextInt(900000);
+        int n = 100000 + new java.security.SecureRandom().nextInt(900000);
         return Integer.toString(n);
+    }
+
+    /** Random hex string of {@code bytes} bytes (2*bytes chars), for session ids/tokens. */
+    public static String randomHex(int bytes) {
+        byte[] b = new byte[bytes];
+        new java.security.SecureRandom().nextBytes(b);
+        return hex(b);
     }
 
     public static String shortId() {

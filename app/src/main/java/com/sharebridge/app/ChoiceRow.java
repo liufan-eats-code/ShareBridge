@@ -29,7 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * A segmented picker that matches the app's dark card language.
+ * A segmented picker that matches the app's editorial card language.
  * Used for connection count and self-test size instead of a spinner:
  * every option stays visible, one tap selects, the chosen pill is filled.
  */
@@ -44,8 +44,8 @@ public final class ChoiceRow extends LinearLayout {
     public ChoiceRow(Context c, String[] options, int initial) {
         super(c);
         setOrientation(HORIZONTAL);
-        GradientDrawable track = Theme.round(c, 0xFF101721, 13);
-        track.setStroke(Theme.dp(c, 1), Theme.LINE_SOFT);
+        GradientDrawable track = Theme.round(c, Theme.BG_ELEV, 12);
+        track.setStroke(Theme.dp(c, 1), Theme.LINE);
         setBackground(track);
         setPadding(Theme.dp(c, 4), Theme.dp(c, 4), Theme.dp(c, 4), Theme.dp(c, 4));
 
@@ -88,13 +88,12 @@ public final class ChoiceRow extends LinearLayout {
             TextView cell = cells.get(i);
             boolean on = i == selected;
             if (on) {
-                GradientDrawable d = Theme.round(getContext(), 0xFF1E3557, 10);
-                d.setStroke(Theme.dp(getContext(), 1), 0xFF3C6CA8);
+                GradientDrawable d = Theme.round(getContext(), Theme.INK, 9);
                 cell.setBackground(d);
-                cell.setTextColor(0xFFEAF2FF);
+                cell.setTextColor(Theme.ON_INK);
             } else {
                 cell.setBackground(null);
-                cell.setTextColor(Theme.TEXT_MUTE);
+                cell.setTextColor(Theme.TEXT_DIM);
             }
         }
     }

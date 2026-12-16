@@ -19,10 +19,15 @@ package com.sharebridge.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.Drawable;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -30,6 +35,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -45,6 +51,8 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -61,8 +69,11 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Date;
 import java.util.Locale;
+import java.text.SimpleDateFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.Map;
@@ -71,6 +82,7 @@ public class MainActivity extends Activity {
     /** Guards concurrent self-tests; a finished run can be started again. */
     private boolean selfTestRunning = false;
     private static final int REQ_PICK = 41;
+    private static final int REQ_PICK_FOLDER = 44;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -88,6 +100,88 @@ public class MainActivity extends Activity {
     private TransferEngine.Pull pull;
     private Thread shareThread, pullThread;
     private final List<Source> picked = new ArrayList<>();
+    /** Empty directories from picked folders (rel paths), sent with the share. */
+    private final List<String> pickedDirs = new ArrayList<>();
+    // --- Privilege modes (send/recv independent, persisted) ---
+    private PrivilegeMode sendMode = PrivilegeMode.NORMAL;
+    private PrivilegeMode recvMode = PrivilegeMode.NORMAL;
+    // --- Transport modes (LAN / Direct hotspot, send/recv independent) ---
+    private TransportMode sendTransport = TransportMode.LAN;
+    private TransportMode recvTransport = TransportMode.LAN;
+    private String directBand = "any";
+    private int directBandwidth = 0;
+    private boolean directWpa3 = true;
+    private DirectHotspot.Session directSession;
+    private volatile boolean directStartCancelled;
+    private String residualSsid;
+    private boolean residualChecked;
+    private ConnectivityManager.NetworkCallback directJoinCallback;
+    private DirectHotspot.P2pJoin directP2pJoin;
+    private boolean directP2pTried;
+    private volatile boolean directBound;
+    private String directGateway;
+    private String directJoinedSsid;
+    private boolean directJoinRetriedWpa3;
+    private Runnable directProbeRunnable;
+    private String directAutoSession;
+    private TextView directRecvStatus;
+    private EditText directSsidBox;
+    private EditText directPassBox;
+    private Runnable pendingDirectAction;
+    private static final int REQ_DIRECT_PERM = 45;
+    private RootPrivShell rootPrivShell;
+    private AdbPrivShell adbPrivShell;
+    private AdbShellManager adbShellManager;
+    /** ADB shell source: built-in wireless debugging or external Shizuku. */
+    private AdbSource adbSource = AdbSource.BUILTIN;
+    private ShizukuPrivShell shizukuPrivShell;
+    private ShizukuShellManager shizukuManager;
+    private rikka.shizuku.Shizuku.OnRequestPermissionResultListener shizukuPermListener;
+    private rikka.shizuku.Shizuku.OnBinderReceivedListener shizukuBinderListener;
+    private rikka.shizuku.Shizuku.OnBinderDeadListener shizukuBinderDeadListener;
+    /** Current screen name, for refreshing after ADB pair/connect. */
+    private String screen = "home";
+    /** Root-receive target for the in-flight pull, or null for normal receive. */
+    private String pullRootTarget;
+    private File pullStageDir;
+    // --- App-bundle receive state (install APK, then restore data) ---
+    private List<String> pullBundlePkgs = new ArrayList<>();
+    private final java.util.concurrent.atomic.AtomicBoolean pullBundleRestore =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+    private boolean pullBundleRestoreActive;
+    // --- App picker state (selection survives search/system toggle) ---
+    private static final class AppEntry {
+        String label, pkg, versionName;
+        long versionCode;
+        boolean system;
+        Drawable icon;
+        String sourceDir;
+        String[] splitDirs;
+    }
+    private List<AppEntry> allApps = new ArrayList<>();
+    private boolean appsLoaded;
+    private final java.util.Set<String> appSelected = new LinkedHashSet<>();
+    private String appFilter = "";
+    private boolean appShowSystem;
+    private final java.util.concurrent.atomic.AtomicBoolean appIncludeCache =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean appForceStop =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+    private LinearLayout appListView;
+    private TextView appBarText;
+    // --- Root browser state (selection survives navigation and back) ---
+    private boolean rootBrowserPickDir;
+    private String rootBrowserPath = "/sdcard";
+    private List<RootBrowser.Entry> rootBrowserEntries = new ArrayList<>();
+    private final java.util.Set<String> rootBrowserSelected = new LinkedHashSet<>();
+    private String rootBrowserFilter = "";
+    private boolean rootBrowserTruncated;
+    private boolean rootBrowserLoadedOk;
+    private int rootBrowserGen;
+    private LinearLayout rootBrowserList;
+    private TextView rootBrowserPathText;
+    private TextView rootBrowserBarText;
+    private View rootBrowserBar;
     private final List<TransferEngine.Item> activeItems = new ArrayList<>();
 
     private final Map<String, Discovered> discovered = new LinkedHashMap<>();
@@ -114,13 +208,14 @@ public class MainActivity extends Activity {
     private static final String PREF = "sharebridge";
 
     private static final class Discovered {
-        String code, name;
+        /** Non-secret beacon session id (v2 beacons carry no pairing code). */
+        String session, name;
         int port;
         String host;
         long seenAt;
         int count;
-        Discovered(String code, String name, int port, String host, int count) {
-            this.code = code; this.name = name; this.port = port; this.host = host; this.count = count;
+        Discovered(String session, String name, int port, String host, int count) {
+            this.session = session; this.name = name; this.port = port; this.host = host; this.count = count;
             this.seenAt = System.currentTimeMillis();
         }
     }
@@ -136,12 +231,26 @@ public class MainActivity extends Activity {
             w.setNavigationBarContrastEnforced(false);
         }
         w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        int flags = 0;
         if (Build.VERSION.SDK_INT >= 23) {
-            w.getDecorView().setSystemUiVisibility(0);
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         }
+        if (Build.VERSION.SDK_INT >= 26) {
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        if (flags != 0) w.getDecorView().setSystemUiVisibility(flags);
         deviceName = Build.MANUFACTURER + " " + Build.MODEL;
         prefs = getSharedPreferences(PREF, MODE_PRIVATE);
         connSetting = readInt("conns", 0);
+        adbSource = AdbSource.fromPref(prefs.getString("adb_source", "builtin"));
+        sendMode = PrivilegeMode.fromPref(prefs.getString("send_privilege", "normal"));
+        recvMode = PrivilegeMode.fromPref(prefs.getString("recv_privilege", "normal"));
+        sendTransport = TransportMode.fromPref(prefs.getString("send_transport", "lan"));
+        recvTransport = TransportMode.fromPref(prefs.getString("recv_transport", "lan"));
+        directBand = prefs.getString("direct_band", "any");
+        if (directBand == null) directBand = "any";
+        directBandwidth = readInt("direct_bandwidth", 0);
+        directWpa3 = prefs.getBoolean("direct_wpa3", true);
         selfTestEnabled = prefs.getBoolean("selftest_on", false);
         selfTestMb = readLong("selftest_mb", 8L);
         // Old builds wrote multi-GB self-test payloads into internal cache,
@@ -155,6 +264,7 @@ public class MainActivity extends Activity {
         File ext = getExternalFilesDir(null);
         saveRoot = new File(ext == null ? getFilesDir() : ext, "received").getAbsolutePath();
         refreshSaveRoot();
+        registerShizukuListeners();
         buildShell();
         showHome();
         startDiscovery();
@@ -172,11 +282,838 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        // Returning from system settings (all-files access, wireless
+        // debugging) or the Shizuku app: re-render the confirm screen so
+        // placement scope, warnings and the default-on restore toggle
+        // reflect the permission just granted.
+        if ("confirm".equals(screen) && pull != null && pull.manifestReady()) {
+            showConfirm();
+        }
+    }
+
     @Override protected void onDestroy() {
         super.onDestroy();
         stopDiscovery();
         if (share != null) share.cancel();
         if (pull != null) pull.cancel();
+        leaveDirectReceiver();
+        final DirectHotspot.Session session = directSession;
+        directSession = null;
+        if (session != null) {
+            // Best effort: reservation close is synchronous, shell stop
+            // commands run on a daemon thread so destroy never blocks.
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() { session.stop(); }
+            }, "direct-stop");
+            t.setDaemon(true);
+            t.start();
+        }
+        unregisterShizukuListeners();
+        closePrivShells();
+    }
+
+    // ------------------------------------------------------- privilege modes
+
+    private AdbShellManager adbManager() {
+        if (adbShellManager == null) adbShellManager = new AdbShellManager(this, prefs);
+        return adbShellManager;
+    }
+
+    private ShizukuShellManager shizukuManager() {
+        if (shizukuManager == null) shizukuManager = new ShizukuShellManager(this);
+        return shizukuManager;
+    }
+
+    /**
+     * Capability level for a mode under the current ADB source. Shizuku
+     * uid is only queried when it can matter (ADB + Shizuku source).
+     */
+    private int levelFor(PrivilegeMode mode) {
+        int uid = mode == PrivilegeMode.ADB && adbSource == AdbSource.SHIZUKU
+                ? shizukuManager().uid() : -1;
+        return mode.effectiveLevel(adbSource, uid);
+    }
+
+    /** Switches ADB source: persists, closes the old source's shell pool. */
+    private void setAdbSource(AdbSource source) {
+        if (source == adbSource) return;
+        adbSource = source;
+        prefs.edit().putString("adb_source", source.prefValue).apply();
+        // Close both ADB pools so no channel from the old source is reused.
+        if (adbPrivShell != null) adbPrivShell.close();
+        if (shizukuPrivShell != null) shizukuPrivShell.close();
+        toast("ADB 来源：" + source.label);
+    }
+
+    private void registerShizukuListeners() {
+        try {
+            shizukuPermListener =
+                    new rikka.shizuku.Shizuku.OnRequestPermissionResultListener() {
+                        @Override public void onRequestPermissionResult(
+                                int requestCode, int grantResult) {
+                            if (requestCode != ShizukuShellManager.REQUEST_CODE) return;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    toast(grantResult
+                                            == PackageManager.PERMISSION_GRANTED
+                                            ? shizukuManager().describe()
+                                            : "Shizuku 授权被拒绝（可切回内置无线调试）");
+                                    refreshScreen();
+                                }
+                            });
+                        }
+                    };
+            rikka.shizuku.Shizuku.addRequestPermissionResultListener(shizukuPermListener);
+            shizukuBinderListener =
+                    new rikka.shizuku.Shizuku.OnBinderReceivedListener() {
+                        @Override public void onBinderReceived() {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (adbSource == AdbSource.SHIZUKU) refreshScreen();
+                                }
+                            });
+                        }
+                    };
+            rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener);
+            shizukuBinderDeadListener =
+                    new rikka.shizuku.Shizuku.OnBinderDeadListener() {
+                        @Override public void onBinderDead() {
+                            if (shizukuPrivShell != null) shizukuPrivShell.close();
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (adbSource == AdbSource.SHIZUKU) refreshScreen();
+                                }
+                            });
+                        }
+                    };
+            rikka.shizuku.Shizuku.addBinderDeadListener(shizukuBinderDeadListener);
+        } catch (Throwable ignored) {
+            // Shizuku API unavailable: built-in source still works.
+        }
+    }
+
+    private void unregisterShizukuListeners() {
+        try {
+            if (shizukuPermListener != null) {
+                rikka.shizuku.Shizuku
+                        .removeRequestPermissionResultListener(shizukuPermListener);
+            }
+            if (shizukuBinderListener != null) {
+                rikka.shizuku.Shizuku.removeBinderReceivedListener(shizukuBinderListener);
+            }
+            if (shizukuBinderDeadListener != null) {
+                rikka.shizuku.Shizuku.removeBinderDeadListener(shizukuBinderDeadListener);
+            }
+        } catch (Throwable ignored) {
+        }
+        shizukuPermListener = null;
+        shizukuBinderListener = null;
+        shizukuBinderDeadListener = null;
+    }
+
+    /** Shared privileged shell for a mode (null for NORMAL). Pool is reusable. */
+    private PrivShell shellFor(PrivilegeMode mode) {
+        if (mode == PrivilegeMode.ROOT) {
+            if (rootPrivShell == null) rootPrivShell = new RootPrivShell();
+            return rootPrivShell;
+        }
+        if (mode == PrivilegeMode.ADB) {
+            if (adbSource == AdbSource.SHIZUKU) {
+                if (shizukuPrivShell == null) {
+                    shizukuPrivShell = new ShizukuPrivShell(shizukuManager());
+                }
+                return shizukuPrivShell;
+            }
+            if (adbPrivShell == null) adbPrivShell = new AdbPrivShell(adbManager());
+            return adbPrivShell;
+        }
+        return null;
+    }
+
+    private void closePrivShells() {
+        if (rootPrivShell != null) rootPrivShell.close();
+        if (adbPrivShell != null) adbPrivShell.close();
+        if (shizukuPrivShell != null) shizukuPrivShell.close();
+    }
+
+    /** Closes the send-side pool when a share ends/cancels (reusable later). */
+    private void closeSendShell() {
+        PrivShell shell = shellFor(sendMode);
+        if (shell != null) shell.close();
+    }
+
+    /**
+     * Verifies the mode's privilege is actually usable (connecting ADB if
+     * needed); returns an error message or null. Background thread only:
+     * may pop the su dialog or do mDNS discovery.
+     */
+    private String privShellError(PrivilegeMode mode) {
+        if (mode == PrivilegeMode.ROOT) {
+            RootShell.State st = RootShell.probe(false);
+            if (st == RootShell.State.GRANTED) return null;
+            return st == RootShell.State.NO_SU
+                    ? "未检测到 su，Root 模式不可用"
+                    : "Root 未授权（请在设置里请求授权）";
+        }
+        if (mode == PrivilegeMode.ADB) {
+            try {
+                if (adbSource == AdbSource.SHIZUKU) {
+                    shizukuManager().ensureReady();
+                } else {
+                    adbManager().ensureConnected();
+                }
+                return null;
+            } catch (Exception e) {
+                return e.getMessage();
+            }
+        }
+        return null;
+    }
+
+    private void refreshScreen() {
+        if ("settings".equals(screen)) showSettings();
+        else if ("send".equals(screen)) showSend();
+        else if ("receive".equals(screen)) showReceive();
+        else if ("confirm".equals(screen) && pull != null && pull.manifestReady()) showConfirm();
+    }
+
+    /** Opens the system "all files access" grant page for this app. */
+    private void openAllFilesAccessSettings() {
+        if (Build.VERSION.SDK_INT < 30) {
+            toast("请到系统设置中授予文件访问权限");
+            return;
+        }
+        try {
+            Intent i = new Intent(
+                    android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(
+                        android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Exception ignored) {
+                toast("请到系统设置中授予文件访问权限");
+            }
+        }
+    }
+
+    /** Opens wireless debugging settings (falls back to developer settings). */
+    private void openWirelessDebuggingSettings() {
+        String[] actions = {
+                "android.settings.WIRELESS_DEBUGGING_SETTINGS",
+                android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                android.provider.Settings.ACTION_SETTINGS,
+        };
+        for (String action : actions) {
+            try {
+                startActivity(new Intent(action));
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        toast("请手动打开：设置 → 开发者选项 → 无线调试");
+    }
+
+    /** One-tap ADB reconnect in the background, then refresh the screen. */
+    private void adbConnectAsync() {
+        toast("正在连接内置 ADB…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String msg;
+                try {
+                    adbManager().ensureConnected();
+                    msg = adbManager().describe();
+                } catch (Exception e) {
+                    msg = e.getMessage();
+                }
+                final String text = msg;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        toast(text);
+                        refreshScreen();
+                    }
+                });
+            }
+        }, "adb-connect").start();
+    }
+
+    /**
+     * Pairing dialog: mDNS auto-fills the pairing port; user reads the
+     * 6-digit code from wireless debugging settings (split-screen helps)
+     * and enters it here. The code is used once and never stored.
+     */
+    private void showAdbPairDialog() {
+        if (!AdbShellManager.supported()) {
+            toast("内置 ADB 需要 Android 11 以上（无线调试）");
+            return;
+        }
+        LinearLayout box = Ui.column(this);
+        int pad = Theme.dp(this, 20);
+        box.setPadding(pad, pad, pad, 0);
+        box.addView(Ui.text(this,
+                "1. 点「打开无线调试设置」，开启无线调试\n"
+                        + "2. 点「使用配对码配对设备」，记下配对码与端口\n"
+                        + "3. 回到这里输入（可用分屏同时看）\n"
+                        + "配对端口会尝试自动发现填入。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        box.addView(Ui.spacer(this, 14));
+        final EditText portBox = new EditText(this);
+        portBox.setHint("配对端口（如 37123）");
+        portBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+        portBox.setTextColor(Theme.TEXT);
+        portBox.setHintTextColor(Theme.TEXT_MUTE);
+        portBox.setSingleLine(true);
+        box.addView(portBox);
+        box.addView(Ui.spacer(this, 10));
+        final EditText codeBox = new EditText(this);
+        codeBox.setHint("6 位配对码");
+        codeBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+        codeBox.setTextColor(Theme.TEXT);
+        codeBox.setHintTextColor(Theme.TEXT_MUTE);
+        codeBox.setSingleLine(true);
+        box.addView(codeBox);
+        box.addView(Ui.spacer(this, 14));
+        TextView openSettings = Ui.ghost(this, "打开无线调试设置");
+        openSettings.setOnClickListener(x -> openWirelessDebuggingSettings());
+        box.addView(openSettings);
+
+        final io.github.muntashirakon.adb.android.AdbMdns[] mdns =
+                new io.github.muntashirakon.adb.android.AdbMdns[1];
+        try {
+            mdns[0] = adbManager().discoverPort(true, new AdbShellManager.PortListener() {
+                @Override public void onPort(final int port) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (portBox.getText().toString().trim().isEmpty()) {
+                                portBox.setText(String.valueOf(port));
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (Exception ignored) {
+        }
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("配对内置 ADB")
+                .setView(box)
+                .setPositiveButton("配对", null)
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override public void onDismiss(DialogInterface d) {
+                        if (mdns[0] != null) {
+                            try { mdns[0].stop(); } catch (Exception ignored) { }
+                        }
+                    }
+                })
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override public void onShow(DialogInterface d) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                final int port;
+                                try {
+                                    port = Integer.parseInt(
+                                            portBox.getText().toString().trim());
+                                } catch (NumberFormatException e) {
+                                    toast("请输入配对端口");
+                                    return;
+                                }
+                                final String code = codeBox.getText().toString().trim();
+                                if (code.length() < 6) {
+                                    toast("请输入 6 位配对码");
+                                    return;
+                                }
+                                toast("正在配对…");
+                                new Thread(new Runnable() {
+                                    @Override public void run() {
+                                        String msg;
+                                        boolean ok = false;
+                                        try {
+                                            ok = adbManager().pair(port, code);
+                                            if (ok) {
+                                                try {
+                                                    adbManager().ensureConnected();
+                                                } catch (Exception ignored) {
+                                                }
+                                                msg = "配对成功 · " + adbManager().describe();
+                                            } else {
+                                                msg = "配对失败：请核对配对码与端口（码会过期）";
+                                            }
+                                        } catch (Exception e) {
+                                            msg = "配对失败：" + e.getMessage();
+                                        }
+                                        final String text = msg;
+                                        final boolean done = ok;
+                                        ui.post(new Runnable() {
+                                            @Override public void run() {
+                                                toast(text);
+                                                if (done) {
+                                                    dialog.dismiss();
+                                                    refreshScreen();
+                                                }
+                                            }
+                                        });
+                                    }
+                                }, "adb-pair").start();
+                            }
+                        });
+            }
+        });
+        dialog.show();
+    }
+
+    /**
+     * ADB source selector + status/actions, used in privilege cards,
+     * settings and the bundle confirm card. Source is device-level:
+     * built-in wireless debugging or external Shizuku.
+     */
+    private void addAdbActions(LinearLayout card) {
+        card.addView(Ui.label(this, "ADB 来源"));
+        card.addView(Ui.spacer(this, 8));
+        ChoiceRow sourcePicker = new ChoiceRow(this,
+                new String[]{"内置无线调试", "外置 Shizuku"}, adbSource.ordinal());
+        sourcePicker.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                setAdbSource(AdbSource.values()[index]);
+                refreshScreen();
+            }
+        });
+        card.addView(sourcePicker);
+        card.addView(Ui.spacer(this, 10));
+        if (adbSource == AdbSource.SHIZUKU) {
+            addShizukuActions(card);
+        } else {
+            addBuiltinAdbActions(card);
+        }
+    }
+
+    /** Built-in wireless debugging status + pair/connect actions. */
+    private void addBuiltinAdbActions(LinearLayout card) {
+        AdbShellManager.Status st = adbManager().status();
+        card.addView(Ui.mono(this, adbManager().describe(), 11,
+                st == AdbShellManager.Status.CONNECTED ? Theme.GREEN : Theme.AMBER));
+        if (st == AdbShellManager.Status.UNSUPPORTED) return;
+        card.addView(Ui.spacer(this, 10));
+        LinearLayout row = Ui.row(this);
+        TextView pair = Ui.ghost(this, st == AdbShellManager.Status.UNPAIRED
+                ? "配对无线调试" : "重新配对");
+        pair.setOnClickListener(x -> showAdbPairDialog());
+        row.addView(pair, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(Ui.hspacer(this, 10));
+        TextView connect = Ui.ghost(this, "一键连接");
+        connect.setOnClickListener(x -> adbConnectAsync());
+        row.addView(connect, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row);
+        card.addView(Ui.spacer(this, 8));
+        TextView open = Ui.ghost(this, "打开无线调试设置");
+        open.setOnClickListener(x -> openWirelessDebuggingSettings());
+        card.addView(open);
+    }
+
+    /** External Shizuku status + authorize/open actions. */
+    private void addShizukuActions(LinearLayout card) {
+        ShizukuShellManager.Status st = shizukuManager().status();
+        boolean ready = st == ShizukuShellManager.Status.GRANTED;
+        card.addView(Ui.mono(this, shizukuManager().describe(), 11,
+                ready ? Theme.GREEN : Theme.AMBER));
+        if (ready && shizukuManager().cachedUid() == 0) {
+            card.addView(Ui.spacer(this, 4));
+            card.addView(Ui.text(this,
+                    "Shizuku 以 Root 运行：ADB 档解锁 Root 级能力（含内部数据）。",
+                    11, Theme.TEXT_DIM, Theme.body()));
+        }
+        card.addView(Ui.spacer(this, 10));
+        LinearLayout row = Ui.row(this);
+        TextView auth = Ui.ghost(this, ready ? "已授权" : "请求 Shizuku 授权");
+        if (ready) auth.setAlpha(0.55f);
+        auth.setOnClickListener(x -> {
+            String err = shizukuManager().requestPermission();
+            if (err != null) toast(err);
+        });
+        row.addView(auth, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(Ui.hspacer(this, 10));
+        TextView open = Ui.ghost(this, "打开 Shizuku");
+        if (st == ShizukuShellManager.Status.NOT_INSTALLED) open.setAlpha(0.55f);
+        open.setOnClickListener(x -> {
+            if (!shizukuManager().openShizuku()) {
+                toast("未安装 Shizuku（可切回内置无线调试）");
+            }
+        });
+        row.addView(open, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row);
+        if (!ready) {
+            card.addView(Ui.spacer(this, 8));
+            TextView back = Ui.ghost(this, "切回内置无线调试");
+            back.setOnClickListener(x -> {
+                setAdbSource(AdbSource.BUILTIN);
+                refreshScreen();
+            });
+            card.addView(back);
+        }
+    }
+
+    /** Segmented privilege selector card (send or receive), persisted. */
+    private View privilegeCard(final boolean forSend, final Runnable refresh) {
+        final PrivilegeMode current = forSend ? sendMode : recvMode;
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, forSend ? "发送权限" : "接收权限",
+                15, Theme.TEXT, Theme.display()));
+        card.addView(Ui.spacer(this, 10));
+        String[] opts = {"普通", "ADB", "Root"};
+        ChoiceRow picker = new ChoiceRow(this, opts, current.ordinal());
+        picker.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                PrivilegeMode mode = PrivilegeMode.values()[index];
+                if (forSend) {
+                    sendMode = mode;
+                    prefs.edit().putString("send_privilege", mode.prefValue).apply();
+                } else {
+                    recvMode = mode;
+                    prefs.edit().putString("recv_privilege", mode.prefValue).apply();
+                }
+                if (refresh != null) refresh.run();
+            }
+        });
+        card.addView(picker);
+        card.addView(Ui.spacer(this, 8));
+        int uid = current == PrivilegeMode.ADB && adbSource == AdbSource.SHIZUKU
+                ? shizukuManager().uid() : -1;
+        card.addView(Ui.text(this,
+                forSend ? current.sendDescription(adbSource, uid)
+                        : current.receiveDescription(adbSource, uid),
+                11, Theme.TEXT_MUTE, Theme.body()));
+        if (current == PrivilegeMode.ADB) {
+            card.addView(Ui.spacer(this, 8));
+            addAdbActions(card);
+        }
+        return card;
+    }
+
+
+    // ------------------------------------------------------ transport modes
+
+    /** Segmented LAN/Direct selector card (send or receive), persisted. */
+    private View transportCard(final boolean forSend, final Runnable refresh) {
+        final TransportMode current = forSend ? sendTransport : recvTransport;
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, forSend ? "发送方式" : "接收方式",
+                15, Theme.TEXT, Theme.display()));
+        card.addView(Ui.spacer(this, 10));
+        ChoiceRow picker = new ChoiceRow(this,
+                new String[]{"LAN 局域网", "Direct 热点直连"}, current.ordinal());
+        picker.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                TransportMode mode = TransportMode.values()[index];
+                if (forSend) {
+                    sendTransport = mode;
+                    prefs.edit().putString("send_transport", mode.prefValue).apply();
+                } else {
+                    recvTransport = mode;
+                    prefs.edit().putString("recv_transport", mode.prefValue).apply();
+                }
+                if (refresh != null) refresh.run();
+            }
+        });
+        card.addView(picker);
+        card.addView(Ui.spacer(this, 8));
+        card.addView(Ui.text(this,
+                forSend ? current.sendDescription() : current.receiveDescription(),
+                11, Theme.TEXT_MUTE, Theme.body()));
+        if (current.isDirect()) {
+            card.addView(Ui.spacer(this, 12));
+            if (forSend) addDirectSendConfig(card, refresh);
+            else addDirectReceiveConfig(card);
+        }
+        return card;
+    }
+
+    private void addDirectSendConfig(LinearLayout card, final Runnable refresh) {
+        if (Build.VERSION.SDK_INT < 26) {
+            card.addView(Ui.text(this,
+                    "Direct 发送需要 Android 8.0 以上（系统本地热点 API）。",
+                    12, Theme.AMBER, Theme.body()));
+            return;
+        }
+        if (residualSsid != null && directSession == null) {
+            card.addView(Ui.text(this,
+                    "检测到上次残留的热点 " + residualSsid + "（进程被杀时未关掉）。",
+                    12, Theme.AMBER, Theme.body()));
+            card.addView(Ui.spacer(this, 8));
+            TextView closeResidual = Ui.ghost(this, "关闭残留热点");
+            closeResidual.setOnClickListener(x -> {
+                final PrivShell shell = shellFor(sendMode);
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        DirectHotspot.stopAnyCmdHotspot(shell);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                residualSsid = null;
+                                toast("残留热点已关闭");
+                                if (refresh != null) refresh.run();
+                            }
+                        });
+                    }
+                }, "direct-residual-stop").start();
+            });
+            card.addView(closeResidual);
+            card.addView(Ui.spacer(this, 12));
+        }
+        if (sendMode == PrivilegeMode.NORMAL) {
+            card.addView(Ui.text(this,
+                    (Build.VERSION.SDK_INT >= 29
+                            ? "普通档优先建 Wi-Fi Direct 组并请求 5GHz 频段"
+                                    + "（实际频段开始后显示，系统可能仍给 2.4GHz）；"
+                                    + "建组失败自动回退系统本地热点。"
+                            : "普通档优先建 Wi-Fi Direct 组（系统命名、频段由系统选择）；"
+                                    + "建组失败自动回退系统本地热点。")
+                            + "热点名与密码开始分享后显示。切到 ADB/Root 可指定频段与加密方式。",
+                    12, Theme.TEXT_DIM, Theme.body()));
+            return;
+        }
+        card.addView(Ui.label(this, "频段"));
+        card.addView(Ui.spacer(this, 8));
+        ChoiceRow bandRow = new ChoiceRow(this, DirectConfig.BAND_LABELS,
+                DirectConfig.bandIndex(directBand));
+        bandRow.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                directBand = DirectConfig.bandFromIndex(index);
+                prefs.edit().putString("direct_band", directBand).apply();
+            }
+        });
+        card.addView(bandRow);
+        card.addView(Ui.spacer(this, 12));
+        card.addView(Ui.label(this, "带宽偏好"));
+        card.addView(Ui.spacer(this, 8));
+        ChoiceRow bwRow = new ChoiceRow(this, DirectConfig.BANDWIDTH_LABELS,
+                DirectConfig.bandwidthIndex(directBandwidth));
+        bwRow.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                directBandwidth = DirectConfig.bandwidthFromIndex(index);
+                prefs.edit().putInt("direct_bandwidth", directBandwidth).apply();
+            }
+        });
+        card.addView(bwRow);
+        card.addView(Ui.spacer(this, 12));
+        card.addView(Ui.label(this, "加密"));
+        card.addView(Ui.spacer(this, 8));
+        ChoiceRow secRow = new ChoiceRow(this,
+                new String[]{"WPA2", "WPA3（兼容）"}, directWpa3 ? 1 : 0);
+        secRow.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                directWpa3 = index == 1;
+                prefs.edit().putBoolean("direct_wpa3", directWpa3).apply();
+            }
+        });
+        card.addView(secRow);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.text(this,
+                "经 cmd wifi 开热点：频段与加密可指定（失败自动降级）；"
+                        + "带宽无命令参数，由系统/驱动按频段决定，偏好仅记录。"
+                        + "6GHz 强制 WPA3。热点名与密码每次随机生成。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        maybeCheckResidualHotspot(refresh);
+    }
+
+    /** One background residual-hotspot check per process (privileged send). */
+    private void maybeCheckResidualHotspot(final Runnable refresh) {
+        if (residualChecked || directSession != null) return;
+        residualChecked = true;
+        final PrivShell shell = shellFor(sendMode);
+        if (shell == null) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final String found = DirectHotspot.findResidualSsid(shell);
+                if (found != null) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            residualSsid = found;
+                            if ("send".equals(screen) && refresh != null) refresh.run();
+                        }
+                    });
+                }
+            }
+        }, "direct-residual-check").start();
+    }
+
+    private EditText directInput(String hint, String value, boolean password) {
+        EditText box = new EditText(this);
+        box.setHint(hint);
+        box.setHintTextColor(Theme.TEXT_MUTE);
+        box.setTextColor(Theme.TEXT);
+        box.setTextSize(15);
+        box.setTypeface(Theme.mono());
+        box.setSingleLine(true);
+        box.setInputType(InputType.TYPE_CLASS_TEXT
+                | (password ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        : InputType.TYPE_TEXT_VARIATION_URI));
+        box.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int pad = Theme.dp(this, 14);
+        box.setPadding(pad, pad, pad, pad);
+        if (value != null && !value.isEmpty()) box.setText(value);
+        return box;
+    }
+
+    private void addDirectReceiveConfig(LinearLayout card) {
+        if (Build.VERSION.SDK_INT < 29) {
+            card.addView(Ui.text(this,
+                    "Android 10 以下无法由 App 加入热点：请手动连上发送端热点，"
+                            + "再切回 LAN 模式接收（发现与配对码照常可用）。",
+                    12, Theme.AMBER, Theme.body()));
+            return;
+        }
+        card.addView(Ui.label(this, "发送端热点"));
+        card.addView(Ui.spacer(this, 8));
+        directSsidBox = directInput("热点名（如 DIRECT-SB-AB12）",
+                prefs.getString("direct_ssid", ""), false);
+        card.addView(directSsidBox);
+        card.addView(Ui.spacer(this, 10));
+        directPassBox = directInput("热点密码",
+                prefs.getString("direct_pass", ""), true);
+        card.addView(directPassBox);
+        card.addView(Ui.spacer(this, 10));
+        directRecvStatus = Ui.text(this,
+                directBound && directJoinedSsid != null
+                        ? "已连接热点 " + directJoinedSsid + "，正在搜索发送端…"
+                        : "填发送端屏幕上显示的热点名与密码，连接后自动搜索发送端。"
+                                + "连接期间本 App 的网络绑定到该热点（无互联网）。",
+                12, directBound ? Theme.GREEN : Theme.TEXT_DIM, Theme.body());
+        card.addView(directRecvStatus);
+        card.addView(Ui.spacer(this, 12));
+        TextView join = Ui.button(this,
+                directBound ? "重新连接热点" : "连接热点并接收",
+                Theme.ACCENT, 0xFFFFFFFF);
+        join.setOnClickListener(x -> joinDirectReceiver());
+        Ui.press(join);
+        card.addView(join);
+        card.addView(Ui.spacer(this, 8));
+        TextView clearSaved = Ui.ghost(this, "清除已记住的热点名与密码");
+        clearSaved.setOnClickListener(x -> {
+            prefs.edit().remove("direct_ssid").remove("direct_pass").apply();
+            if (directSsidBox != null) directSsidBox.setText("");
+            if (directPassBox != null) directPassBox.setText("");
+            toast("已清除");
+        });
+        card.addView(clearSaved);
+    }
+
+    // ------------------------------------------------- direct permissions
+
+    private String[] directPermissionsNeeded() {
+        java.util.List<String> need = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES")
+                    != PackageManager.PERMISSION_GRANTED) {
+                need.add("android.permission.NEARBY_WIFI_DEVICES");
+            }
+        } else if (Build.VERSION.SDK_INT >= 23) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED) {
+                need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            }
+        }
+        return need.toArray(new String[0]);
+    }
+
+    private void ensureDirectPermissions(final Runnable action) {
+        String[] need = directPermissionsNeeded();
+        if (need.length == 0 || Build.VERSION.SDK_INT < 23) {
+            action.run();
+            return;
+        }
+        pendingDirectAction = action;
+        requestPermissions(need, REQ_DIRECT_PERM);
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_DIRECT_PERM) return;
+        boolean ok = grantResults.length > 0;
+        for (int r : grantResults) {
+            if (r != PackageManager.PERMISSION_GRANTED) ok = false;
+        }
+        Runnable action = pendingDirectAction;
+        pendingDirectAction = null;
+        if (ok && action != null) action.run();
+        else toast("未授予附近设备/定位权限，Direct 热点无法开启或加入");
+    }
+
+    // ---------------------------------------------------- direct lifecycle
+
+    /** Stops the sender hotspot off-UI; idempotent. */
+    private void stopDirectSenderAsync() {
+        final DirectHotspot.Session session = directSession;
+        directSession = null;
+        if (session == null) return;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() { session.stop(); }
+        }, "direct-stop");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Unbinds from the sender hotspot / P2P group; idempotent. */
+    private void leaveDirectReceiver() {
+        ConnectivityManager.NetworkCallback cb = directJoinCallback;
+        directJoinCallback = null;
+        DirectHotspot.P2pJoin p2p = directP2pJoin;
+        directP2pJoin = null;
+        boolean wasBound = directBound;
+        directBound = false;
+        directGateway = null;
+        directJoinedSsid = null;
+        directAutoSession = null;
+        stopDirectProbes();
+        if (p2p != null) DirectHotspot.leaveP2p(this, p2p);
+        if (cb != null || wasBound) DirectHotspot.leave(this, cb);
+    }
+
+    /**
+     * Sends unicast discovery probes to the gateway/group-owner IP
+     * from the discovery socket (so replies land there), in case
+     * broadcast beacons do not cross the P2P/hotspot subnet.
+     */
+    private void startDirectProbes() {
+        stopDirectProbes();
+        directProbeRunnable = new Runnable() {
+            @Override public void run() {
+                if (!directBound || pull != null || directGateway == null) return;
+                DatagramSocket ds = beaconSocket;
+                if (ds != null && !ds.isClosed()) {
+                    try {
+                        byte[] probe = DirectConfig.probeBytes();
+                        ds.send(new DatagramPacket(probe, probe.length,
+                                InetAddress.getByName(directGateway),
+                                TransferEngine.PORT));
+                    } catch (Exception ignored) { }
+                }
+                ui.postDelayed(this, 1000);
+            }
+        };
+        ui.post(directProbeRunnable);
+    }
+
+    private void stopDirectProbes() {
+        if (directProbeRunnable != null) {
+            ui.removeCallbacks(directProbeRunnable);
+            directProbeRunnable = null;
+        }
+    }
+
+    private void setDirectRecvStatus(String text, int color) {
+        if (directRecvStatus != null) {
+            directRecvStatus.setText(text);
+            directRecvStatus.setTextColor(color);
+        }
     }
 
     private void buildShell() {
@@ -198,6 +1135,18 @@ public class MainActivity extends Activity {
     }
 
     private void clear() {
+        if (rootBrowserBar != null) {
+            root.removeView(rootBrowserBar);
+            rootBrowserBar = null;
+            rootBrowserBarText = null;
+        }
+        rootBrowserList = null;
+        rootBrowserPathText = null;
+        directRecvStatus = null;
+        directSsidBox = null;
+        directPassBox = null;
+        appListView = null;
+        appBarText = null;
         content.removeAllViews();
         dial = null; segBar = null; speedText = null; etaText = null; phaseText = null;
         fileNowText = null; fileCountText = null; byteNowText = null; filePctText = null; fileBar = null;
@@ -319,31 +1268,34 @@ public class MainActivity extends Activity {
         v.addView(header("自检 · " + sizeText(mb), this::showHome));
         v.addView(Ui.spacer(this, 16));
 
+        LinearLayout sheet = Ui.darkCard(this);
         dial = new DialView(this);
         dial.setLayoutParams(Ui.lpMatch(Theme.dp(this, 240)));
         dial.setState(0f, "0%", "回环自检");
-        v.addView(dial);
+        sheet.addView(dial);
 
         LinearLayout meta = Ui.row(this);
         meta.setGravity(Gravity.CENTER);
-        speedText = Ui.mono(this, "—", 14, Theme.TEXT);
+        speedText = Ui.mono(this, "—", 14, Theme.NEON);
         meta.addView(speedText);
         meta.addView(Ui.hspacer(this, 14));
-        meta.addView(Ui.text(this, "·", 14, Theme.TEXT_MUTE, Theme.body()));
+        meta.addView(Ui.text(this, "·", 14, Theme.DARK_DIM, Theme.body()));
         meta.addView(Ui.hspacer(this, 14));
-        etaText = Ui.mono(this, "—", 14, Theme.TEXT_DIM);
+        etaText = Ui.mono(this, "—", 14, Theme.DARK_DIM);
         meta.addView(etaText);
-        v.addView(meta);
+        sheet.addView(meta);
 
-        v.addView(Ui.spacer(this, 18));
+        sheet.addView(Ui.spacer(this, 18));
         segBar = new SegmentBar(this);
+        segBar.setOnDark(true);
         segBar.setLayoutParams(Ui.lpMatch(Theme.dp(this, 8)));
-        v.addView(segBar);
+        sheet.addView(segBar);
 
-        v.addView(Ui.spacer(this, 16));
-        phaseText = Ui.text(this, "准备测试文件…", 12, Theme.TEXT_MUTE, Theme.mono());
+        sheet.addView(Ui.spacer(this, 14));
+        phaseText = Ui.text(this, "准备测试文件…", 12, Theme.DARK_DIM, Theme.mono());
         phaseText.setGravity(Gravity.CENTER);
-        v.addView(phaseText);
+        sheet.addView(phaseText);
+        v.addView(sheet);
 
         v.addView(Ui.spacer(this, 20));
         LinearLayout live = Ui.card(this);
@@ -368,7 +1320,7 @@ public class MainActivity extends Activity {
         byteNowText = Ui.mono(this, "0 B / 0 B", 12, Theme.TEXT_DIM);
         byteRow.addView(byteNowText);
         byteRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        filePctText = Ui.mono(this, "0%", 13, Theme.ACCENT);
+        filePctText = Ui.mono(this, "0%", 13, Theme.ACCENT_DEEP);
         byteRow.addView(filePctText);
         live.addView(byteRow);
         v.addView(live);
@@ -424,11 +1376,14 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------- home
 
     private void showHome() {
+        screen = "home";
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header(null, null));
         v.addView(Ui.spacer(this, 46));
 
+        v.addView(Ui.eyebrow(this, "SHAREBRIDGE — LOCAL TRANSFER"));
+        v.addView(Ui.spacer(this, 14));
         TextView kicker = Ui.label(this, "局域网直传 · 多连接并行");
         v.addView(kicker);
         v.addView(Ui.spacer(this, 12));
@@ -436,7 +1391,7 @@ public class MainActivity extends Activity {
         TextView h1 = Ui.text(this, "传文件，", 38, Theme.TEXT, Theme.display());
         h1.setLetterSpacing(-0.025f);
         v.addView(h1);
-        TextView h2 = Ui.text(this, "比蓝牙快得多.", 38, Theme.ACCENT, Theme.display());
+        TextView h2 = Ui.text(this, "比蓝牙快得多.", 38, Theme.ACCENT_DEEP, Theme.display());
         h2.setLetterSpacing(-0.025f);
         v.addView(h2);
 
@@ -451,11 +1406,11 @@ public class MainActivity extends Activity {
 
         LinearLayout tiles = Ui.row(this);
         tiles.setGravity(Gravity.TOP);
-        tiles.addView(tile("发送", "选择文件并开出热点或局域网会话",
-                Theme.ACCENT, 0xFF0A1424, () -> showSend()));
+        tiles.addView(tile("01 / SEND", "发送", "选择文件并开出热点或局域网会话",
+                Theme.ACCENT_DEEP, Theme.PASTEL_PEACH, () -> showSend()));
         tiles.addView(Ui.hspacer(this, 12));
-        tiles.addView(tile("接收", "自动发现附近的分享，或输入配对码",
-                Theme.GREEN, 0xFF0A1A15, () -> showReceive()));
+        tiles.addView(tile("02 / RECEIVE", "接收", "自动发现附近的分享，或输入配对码",
+                Theme.GREEN, Theme.PASTEL_SAGE, () -> showReceive()));
         v.addView(tiles);
 
         v.addView(Ui.spacer(this, 26));
@@ -529,7 +1484,7 @@ public class MainActivity extends Activity {
         return mb + " MB";
     }
 
-    /** A dark pill switch that matches the app instead of a stock Switch. */
+    /** A pill switch that matches the app instead of a stock Switch. */
     private View toggleRow(final String title, final String sub, final boolean initial,
                            final java.util.concurrent.atomic.AtomicBoolean holder,
                            final Runnable onChanged) {
@@ -549,11 +1504,11 @@ public class MainActivity extends Activity {
         final boolean[] on = {initial};
         final Runnable paint = new Runnable() {
             @Override public void run() {
-                GradientDrawable d = Theme.round(MainActivity.this, on[0] ? Theme.ACCENT : 0xFF2A3546, 100);
-                d.setStroke(Theme.dp(MainActivity.this, 1), on[0] ? 0xFF6FA8FF : Theme.LINE);
+                GradientDrawable d = Theme.round(MainActivity.this, on[0] ? Theme.INK : Theme.SURFACE_HI, 100);
+                d.setStroke(Theme.dp(MainActivity.this, 1), on[0] ? Theme.INK : Theme.LINE);
                 track.setBackground(d);
                 track.setText(on[0] ? "●" : "○");
-                track.setTextColor(on[0] ? 0xFFFFFFFF : Theme.TEXT_MUTE);
+                track.setTextColor(on[0] ? Theme.ON_INK : Theme.TEXT_MUTE);
                 track.setTextSize(11);
                 track.setGravity(Gravity.CENTER);
             }
@@ -573,10 +1528,13 @@ public class MainActivity extends Activity {
     }
 
     private void showSettings() {
+        screen = "settings";
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header("设置", this::showHome));
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.eyebrow(this, "SETTINGS"));
+        v.addView(Ui.spacer(this, 10));
         v.addView(Ui.text(this, "保存位置", 26, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 6));
         v.addView(Ui.text(this, "接收到的文件默认进入 Download/ShareBridge；设了全局目录就用全局目录，接收时还能单独改一次。",
@@ -624,21 +1582,7 @@ public class MainActivity extends Activity {
         if (!Storage.hasAllFilesAccess(this) && Build.VERSION.SDK_INT >= 30) {
             v.addView(Ui.spacer(this, 10));
             TextView grant = Ui.ghost(this, "授予「所有文件访问」以便直接写入 Download");
-            grant.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View x) {
-                    try {
-                        Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                        i.setData(Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Exception e) {
-                        try {
-                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                        } catch (Exception ignored) {
-                            toast("请到系统设置中授予文件访问权限");
-                        }
-                    }
-                }
-            });
+            grant.setOnClickListener(x -> openAllFilesAccessSettings());
             v.addView(grant);
         }
 
@@ -725,7 +1669,7 @@ public class MainActivity extends Activity {
         amount.setHintTextColor(Theme.TEXT_MUTE);
         amount.setHint("输入 MB 数");
         amount.setSingleLine(true);
-        amount.setBackground(Theme.roundStroke(this, 0xFF101721, 12, Theme.LINE, 1));
+        amount.setBackground(Theme.roundStroke(this, Theme.SURFACE, 12, Theme.LINE, 1));
         int pad = Theme.dp(this, 12);
         amount.setPadding(pad, pad, pad, pad);
         customRow.addView(amount, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -734,7 +1678,7 @@ public class MainActivity extends Activity {
         final TextView unitLabel = Ui.text(this, "MB", 13, Theme.TEXT_DIM, Theme.mono());
         unitLabel.setGravity(Gravity.CENTER);
         unitLabel.setPadding(pad, pad, pad, pad);
-        unitLabel.setBackground(Theme.roundStroke(this, 0xFF1A2330, 12, Theme.LINE, 1));
+        unitLabel.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
         customRow.addView(unitLabel);
         customRow.setVisibility(custom ? View.VISIBLE : View.GONE);
 
@@ -831,10 +1775,34 @@ public class MainActivity extends Activity {
         v.addView(clean);
 
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, "权限模式", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, "发送与接收分别选择：普通 / ADB / Root。ADB 来源二选一：内置无线调试（Android 11+，配对一次后一键连接）或外置 Shizuku（Shizuku 以 Root 运行时 ADB 档解锁 Root 级能力）。特权只由本机显式开启，对端永远不能指定路径或命令；特权文件直读发送，不占发送端暂存空间。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout adbSourceCard = Ui.card(this);
+        adbSourceCard.addView(Ui.text(this, "ADB 来源", 15, Theme.TEXT, Theme.display()));
+        adbSourceCard.addView(Ui.spacer(this, 10));
+        addAdbActions(adbSourceCard);
+        v.addView(adbSourceCard);
+        v.addView(Ui.spacer(this, 12));
+        v.addView(privilegeCard(true, this::showSettings));
+        v.addView(Ui.spacer(this, 12));
+        v.addView(privilegeCard(false, this::showSettings));
+
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, "Root 模式", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, "Root 接收目录仅在接收权限为 Root 时生效：接收先落暂存，成功后安装到预设目录。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(rootCard());
+
+        v.addView(Ui.spacer(this, 26));
         LinearLayout about = Ui.card(this);
         about.addView(Ui.label(this, "关于"));
         about.addView(Ui.spacer(this, 8));
-        about.addView(Ui.text(this, "ShareBridge 0.1.0 · 独立局域网传输", 12, Theme.TEXT_DIM, Theme.body()));
+        about.addView(Ui.text(this, "ShareBridge 0.2.0 · 独立局域网传输", 12, Theme.TEXT_DIM, Theme.body()));
         about.addView(Ui.spacer(this, 4));
         about.addView(Ui.text(this, "TCP + sendfile 零拷贝 · 并行分片 · SHA-256", 11, Theme.TEXT_MUTE, Theme.mono()));
         v.addView(about);
@@ -842,22 +1810,121 @@ public class MainActivity extends Activity {
         swap(v);
     }
 
-    private View tile(String title, String sub, int accent, int bgTint, Runnable onClick) {
+    private String rootStateText() {
+        switch (RootShell.cachedState()) {
+            case GRANTED: return "已授权（uid=0）";
+            case DENIED: return "未授权（su 拒绝或超时）";
+            case NO_SU: return "未检测到 su";
+            default: return "未检测";
+        }
+    }
+
+    private View rootCard() {
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, "Root 状态", 15, Theme.TEXT, Theme.display()));
+        card.addView(Ui.spacer(this, 6));
+        card.addView(Ui.mono(this, rootStateText(), 12,
+                RootShell.isGranted() ? Theme.GREEN : Theme.TEXT_DIM));
+        card.addView(Ui.spacer(this, 12));
+        TextView probe = Ui.ghost(this, "请求 Root 授权");
+        probe.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View x) {
+                toast("正在请求 Root 授权…");
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        final RootShell.State st = RootShell.probe(true);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                toast("Root 状态：" + rootStateText());
+                                showSettings();
+                            }
+                        });
+                    }
+                }, "root-probe").start();
+            }
+        });
+        card.addView(probe);
+        card.addView(Ui.spacer(this, 16));
+
+        final java.util.concurrent.atomic.AtomicBoolean rootRecv =
+                new java.util.concurrent.atomic.AtomicBoolean(prefs.getBoolean("root_receive", false));
+        card.addView(toggleRow("允许 Root 接收",
+                "接收先落应用暂存区，成功后用 su 安装到下方目录；确认页会明确提示",
+                rootRecv.get(), rootRecv, new Runnable() {
+                    @Override public void run() {
+                        prefs.edit().putBoolean("root_receive", rootRecv.get()).apply();
+                    }
+                }));
+        card.addView(Ui.spacer(this, 12));
+        card.addView(Ui.label(this, "Root 接收目录"));
+        card.addView(Ui.spacer(this, 8));
+        final EditText dirBox = new EditText(this);
+        dirBox.setHint("/data/local/tmp/ShareBridge");
+        dirBox.setHintTextColor(Theme.TEXT_MUTE);
+        dirBox.setTextColor(Theme.TEXT);
+        dirBox.setTextSize(13);
+        dirBox.setTypeface(Theme.mono());
+        dirBox.setSingleLine(true);
+        String saved = prefs.getString("root_dir", "");
+        if (saved != null && !saved.isEmpty()) dirBox.setText(saved);
+        dirBox.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int pad = Theme.dp(this, 12);
+        dirBox.setPadding(pad, pad, pad, pad);
+        card.addView(dirBox);
+        card.addView(Ui.spacer(this, 10));
+        TextView save = Ui.ghost(this, "保存 Root 接收目录");
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View x) {
+                String v = dirBox.getText().toString().trim();
+                if (!v.startsWith("/") || v.length() < 2) {
+                    toast("请输入绝对路径，如 /data/local/tmp/ShareBridge");
+                    return;
+                }
+                prefs.edit().putString("root_dir", v).apply();
+                toast("Root 接收目录已保存：" + v);
+            }
+        });
+        LinearLayout dirBtns = Ui.row(this);
+        dirBtns.addView(save, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dirBtns.addView(Ui.hspacer(this, 10));
+        TextView browseDir = Ui.ghost(this, "浏览选择");
+        browseDir.setOnClickListener(x -> showRootBrowser(true));
+        dirBtns.addView(browseDir, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(dirBtns);
+        return card;
+    }
+
+    /** True when this receive should install via Root after transfer. */
+    private boolean rootReceiveReady() {
+        if (recvMode != PrivilegeMode.ROOT) return false;
+        if (!prefs.getBoolean("root_receive", false)) return false;
+        String dir = prefs.getString("root_dir", "");
+        return dir != null && dir.startsWith("/") && RootShell.isGranted();
+    }
+
+
+    private View tile(String eyebrow, String title, String sub, int accent, int bgTint, Runnable onClick) {
         LinearLayout t = Ui.column(this);
-        GradientDrawable d = Theme.round(this, bgTint, 22);
-        d.setStroke(Theme.dp(this, 1), Ui.sat(accent, 0.34f));
+        GradientDrawable d = Theme.round(this, bgTint, 20);
+        d.setStroke(Theme.dp(this, 1), Theme.LINE);
         t.setBackground(d);
         int p = Theme.dp(this, 18);
         t.setPadding(p, p, p, p);
         t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView num = Ui.mono(this, eyebrow, 10, Theme.TEXT_DIM);
+        num.setLetterSpacing(0.16f);
+        t.addView(num);
+        t.addView(Ui.spacer(this, 14));
         TextView glyph = Ui.text(this, title.equals("发送") ? "↗" : "↙", 26, accent, Theme.display());
         t.addView(glyph);
-        t.addView(Ui.spacer(this, 16));
+        t.addView(Ui.spacer(this, 14));
         TextView name = Ui.text(this, title, 18, Theme.TEXT, Theme.display());
         t.addView(name);
         t.addView(Ui.spacer(this, 6));
-        TextView s = Ui.text(this, sub, 12, Theme.TEXT_MUTE, Theme.body());
+        TextView s = Ui.text(this, sub, 12, Theme.TEXT_DIM, Theme.body());
         s.setLineSpacing(Theme.dp(this, 3), 1f);
         t.addView(s);
 
@@ -873,36 +1940,90 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------- send
 
     private void showSend() {
+        screen = "send";
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header("发送", this::showHome));
         v.addView(Ui.spacer(this, 26));
-
-        v.addView(Ui.text(this, "选择文件", 28, Theme.TEXT, Theme.display()));
+        v.addView(Ui.eyebrow(this, "01 — SEND"));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "选择文件或文件夹", 28, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 8));
-        v.addView(Ui.text(this, "可多选；文件夹请在系统选择器内长按选择。",
+        v.addView(Ui.text(this, "可多选、可多次追加；文件夹会保留相对路径与空目录。",
                 13, Theme.TEXT_DIM, Theme.body()));
-        v.addView(Ui.spacer(this, 20));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(privilegeCard(true, this::showSend));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(transportCard(true, this::showSend));
+        v.addView(Ui.spacer(this, 16));
 
-        TextView pick = Ui.button(this, picked.isEmpty() ? "打开文件选择器" : "重新选择文件",
+        TextView pick = Ui.button(this, picked.isEmpty() ? "选择文件" : "继续添加文件",
                 Theme.SURFACE_HI, Theme.TEXT);
         pick.setOnClickListener(x -> openPicker());
         Ui.press(pick);
         v.addView(pick);
+        v.addView(Ui.spacer(this, 10));
+        TextView pickDir = Ui.button(this, "选择文件夹", Theme.SURFACE_HI, Theme.TEXT);
+        pickDir.setOnClickListener(x -> openFolderPicker());
+        Ui.press(pickDir);
+        v.addView(pickDir);
+        v.addView(Ui.spacer(this, 10));
+        int sendLevel = levelFor(sendMode);
+        String appLabel = sendLevel >= 2 ? "一键传输应用（全数据）"
+                : sendLevel == 1 ? "一键传输应用（安装包+外部数据）"
+                : "一键传输应用（安装包）";
+        TextView appPick = Ui.button(this, appSelected.isEmpty()
+                        ? appLabel
+                        : appLabel + " · 已选 " + appSelected.size(),
+                Theme.ACCENT, 0xFFFFFFFF);
+        appPick.setOnClickListener(x -> showAppPicker());
+        Ui.press(appPick);
+        v.addView(appPick);
+        if (sendLevel >= 1) {
+            String browseLabel = sendMode == PrivilegeMode.ROOT
+                    ? "Root 浏览手机" : "ADB 浏览手机";
+            v.addView(Ui.spacer(this, 10));
+            TextView rootBrowse = Ui.button(this, rootBrowserSelected.isEmpty()
+                            ? browseLabel
+                            : browseLabel + "（已选 " + rootBrowserSelected.size() + "）",
+                    Theme.SURFACE_HI, Theme.TEXT);
+            rootBrowse.setOnClickListener(x -> showRootBrowser(false));
+            Ui.press(rootBrowse);
+            v.addView(rootBrowse);
+            v.addView(Ui.spacer(this, 10));
+            TextView rootPick = Ui.ghost(this, "手动输入路径（"
+                    + (sendMode == PrivilegeMode.ROOT ? "Root" : "ADB") + "）");
+            rootPick.setOnClickListener(x -> showRootPathDialog());
+            v.addView(rootPick);
+        } else {
+            v.addView(Ui.spacer(this, 10));
+            v.addView(Ui.text(this, "普通模式无特权浏览器；切到 ADB/Root 可浏览全机路径直读发送。",
+                    11, Theme.TEXT_MUTE, Theme.body()));
+        }
 
-        if (!picked.isEmpty()) {
+        if (!picked.isEmpty() || !pickedDirs.isEmpty()) {
             v.addView(Ui.spacer(this, 18));
             v.addView(pickedList());
             v.addView(Ui.spacer(this, 18));
 
             long total = 0;
-            for (Source s : picked) total += s.size();
+            for (Source src : picked) total += src.size();
             LinearLayout sum = Ui.row(this);
             sum.addView(Ui.label(this, "待发送"));
             sum.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            sum.addView(Ui.mono(this, picked.size() + " 个 · " + Fmt.bytes(total), 13, Theme.TEXT_DIM));
+            sum.addView(Ui.mono(this, picked.size() + " 个文件"
+                    + (pickedDirs.isEmpty() ? "" : " · " + pickedDirs.size() + " 个空目录")
+                    + " · " + Fmt.bytes(total), 13, Theme.TEXT_DIM));
             v.addView(sum);
-            v.addView(Ui.spacer(this, 22));
+            v.addView(Ui.spacer(this, 14));
+            TextView clearBtn = Ui.ghost(this, "清空待发送列表");
+            clearBtn.setOnClickListener(x -> {
+                picked.clear();
+                pickedDirs.clear();
+                showSend();
+            });
+            v.addView(clearBtn);
+            v.addView(Ui.spacer(this, 14));
 
             TextView go = Ui.button(this, "开始分享", Theme.ACCENT, 0xFFFFFFFF);
             go.setOnClickListener(x -> startShare());
@@ -915,7 +2036,10 @@ public class MainActivity extends Activity {
         hint.addView(Ui.label(this, "提示"));
         hint.addView(Ui.spacer(this, 8));
         hint.addView(Ui.text(this,
-                "接收端在同一 Wi-Fi 会自动看到这个会话。若无自动发现，让对方手动输入显示出的 6 位配对码。",
+                sendTransport.isDirect()
+                        ? "开始分享后本机开热点，屏幕显示热点名与密码；接收端切到 Direct 填入连接，"
+                                + "发现会话后仍需你在这里批准对方设备。无自动发现时让对方输入热点网关 IP 与配对码。"
+                        : "接收端在同一 Wi-Fi 会自动看到这个会话并点选连接；连接后需要你在这里批准对方设备，才会下发清单。无自动发现时，让对方输入你的 IP 与显示的 6 位配对码。",
                 12, Theme.TEXT_DIM, Theme.body()));
         v.addView(hint);
 
@@ -938,12 +2062,12 @@ public class MainActivity extends Activity {
             LinearLayout r = Ui.row(this);
             r.setPadding(0, Theme.dp(this, 7), 0, Theme.dp(this, 7));
 
-            TextView dot = Ui.text(this, "▪", 10, Theme.ACCENT, Theme.body());
+            TextView dot = Ui.text(this, "▪", 10, Theme.ACCENT_DEEP, Theme.body());
             dot.setPadding(0, 0, Theme.dp(this, 9), 0);
             r.addView(dot);
 
             LinearLayout col = Ui.column(this);
-            TextView n = Ui.text(this, s.name(), 13, Theme.TEXT, Theme.body());
+            TextView n = Ui.text(this, s.relPath(), 13, Theme.TEXT, Theme.body());
             n.setMaxLines(1);
             n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             col.addView(n);
@@ -985,8 +2109,945 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void openFolderPicker() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_PICK_FOLDER);
+        } catch (Exception e) {
+            toast("系统不支持选择文件夹");
+        }
+    }
+
+    /** Privileged-path send: local user types an absolute path; peer never can. */
+    private void showRootPathDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("/data/... 或 /sdcard/...");
+        input.setSingleLine(true);
+        input.setTextColor(Theme.TEXT);
+        input.setHintTextColor(Theme.TEXT_MUTE);
+        int pad = Theme.dp(this, 16);
+        input.setPadding(pad, pad, pad, 0);
+        new AlertDialog.Builder(this)
+                .setTitle((sendMode == PrivilegeMode.ROOT ? "Root" : "ADB") + " 路径发送")
+                .setMessage("输入本机绝对路径（文件或文件夹）。只枚举元数据，传输时直读原文件，不占发送端暂存空间。")
+                .setView(input)
+                .setPositiveButton("添加", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        String path = input.getText().toString().trim();
+                        if (!path.startsWith("/")) { toast("请输入绝对路径"); return; }
+                        addRootPath(path);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void addRootPath(final String path) {
+        List<String> one = new ArrayList<>();
+        one.add(path);
+        addRootPaths(one, false);
+    }
+
+    /**
+     * Expands each selected local/Root path and appends what succeeded.
+     * One bad path never discards the rest; failures are counted in the
+     * toast and (from the browser) stay selected for a retry.
+     */
+    private void addRootPaths(final List<String> paths, final boolean fromBrowser) {
+        if (paths.isEmpty()) return;
+        toast(paths.size() == 1 ? "正在处理路径…" : "正在处理 " + paths.size() + " 个路径…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<Source> sources = new ArrayList<>();
+                final List<String> dirs = new ArrayList<>();
+                final List<String> succeeded = new ArrayList<>();
+                int skipped = 0;
+                int failed = 0;
+                String firstError = null;
+                for (String path : paths) {
+                    try {
+                        FolderExpander.Result r = expandLocalPath(path);
+                        sources.addAll(r.sources);
+                        dirs.addAll(r.emptyDirs);
+                        skipped += r.skipped;
+                        succeeded.add(path);
+                    } catch (Exception e) {
+                        failed++;
+                        if (firstError == null) firstError = e.getMessage();
+                    }
+                }
+                final int fSkipped = skipped;
+                final int fFailed = failed;
+                final String fFirstError = firstError;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        picked.addAll(sources);
+                        pickedDirs.addAll(dirs);
+                        if (fromBrowser) rootBrowserSelected.removeAll(succeeded);
+                        if (!succeeded.isEmpty()) {
+                            String msg = "已添加 " + sources.size() + " 个文件"
+                                    + (dirs.isEmpty() ? "" : "、" + dirs.size() + " 个空目录")
+                                    + (fSkipped > 0 ? "，跳过 " + fSkipped + " 项" : "");
+                            if (fFailed > 0) {
+                                msg += "；" + fFailed + " 个路径失败"
+                                        + (fFirstError == null ? "" : "（" + fFirstError + "）");
+                            }
+                            toast(msg);
+                            showSend();
+                        } else {
+                            toast("添加失败" + (fFailed > 1 ? "（" + fFailed + " 个路径）" : "")
+                                    + "：" + fFirstError);
+                            if (fromBrowser) showRootBrowser(false);
+                        }
+                    }
+                });
+            }
+        }, "root-path").start();
+    }
+
+    /**
+     * Expands a local path for sending with zero staging: readable files go
+     * through sendfile, the rest stream from the privileged shell (dd)
+     * at transfer time. Enumeration is metadata-only.
+     */
+    private FolderExpander.Result expandLocalPath(String path) throws Exception {
+        String base = new File(path).getName();
+        if (base.isEmpty()) base = "root";
+        if (sendMode != PrivilegeMode.NORMAL) {
+            String err = privShellError(sendMode);
+            if (err != null) throw new Exception(err);
+            PrivShell shell = shellFor(sendMode);
+            PrivShell.EnumEntry st = shell.statOne(path, base);
+            if (st == null) {
+                throw new Exception((sendMode == PrivilegeMode.ROOT ? "Root" : "ADB")
+                        + " 也看不到该路径: " + path);
+            }
+            FolderExpander.Result r = new FolderExpander.Result();
+            if (!st.isDir) {
+                Source src = AppBundle.sourceForPath(shell, path, base);
+                if (src == null) throw new Exception("路径不可读: " + path);
+                r.sources.add(src);
+                return r;
+            }
+            PrivShell.EnumResult er = shell.enumerate(path, base, null);
+            if (!er.exists) throw new Exception("目录不存在: " + path);
+            r.sources.addAll(AppBundle.sourcesForEnum(shell, er));
+            r.emptyDirs.addAll(er.emptyDirs);
+            r.skipped = er.skipped;
+            r.truncated = er.truncated;
+            if (r.sources.isEmpty() && r.emptyDirs.isEmpty()) {
+                throw new Exception("路径为空或全部不可读: " + path);
+            }
+            return r;
+        }
+        File f = new File(path);
+        if (f.canRead() && (f.isFile() || f.isDirectory())) {
+            FolderExpander.Result r = FolderExpander.expandFile(f);
+            if (!r.sources.isEmpty() || !r.emptyDirs.isEmpty()) return r;
+        }
+        throw new Exception("普通模式不可读该路径（切到 ADB/Root 后重试）: " + path);
+    }
+
+    // ----------------------------------------------------------- App picker
+
+    /**
+     * Custom app picker for one-tap app transfer: choose installed apps,
+     * enumerate APK(s) + data directories as ShareBridgeApp/<pkg>/ sources
+     * (zero staging, scope gated by send privilege mode), then send through
+     * the normal share flow. Receiver installs, then restores.
+     */
+    private void showAppPicker() {
+        appFilter = "";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · 一键传输应用", this::showSend));
+        v.addView(Ui.spacer(this, 18));
+        v.addView(Ui.eyebrow(this, "APPS — FULL DATA"));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "选择应用", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this,
+                "当前发送权限（" + sendMode.label
+                        + (sendMode == PrivilegeMode.ADB ? " · " + adbSource.label : "")
+                        + "）包含：" + PrivilegeMode.appTransferScope(levelFor(sendMode))
+                        + "。只枚举元数据，传输时直读原文件，不占发送端空间；"
+                        + "接收端会先安装再按其权限恢复数据。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 14));
+
+        final java.util.concurrent.atomic.AtomicBoolean showSys =
+                new java.util.concurrent.atomic.AtomicBoolean(appShowSystem);
+        v.addView(compactToggle("显示系统应用", showSys, new Runnable() {
+            @Override public void run() {
+                appShowSystem = showSys.get();
+                renderAppList(null);
+            }
+        }));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(compactToggle("包含缓存（cache / code_cache）", appIncludeCache, null));
+        if (sendMode != PrivilegeMode.NORMAL) {
+            v.addView(Ui.spacer(this, 8));
+            v.addView(compactToggle("添加前停止应用（保证数据库一致，会关闭所选应用）",
+                    appForceStop, null));
+        }
+        v.addView(Ui.spacer(this, 14));
+
+        final EditText filterBox = new EditText(this);
+        filterBox.setHint("按应用名或包名搜索");
+        filterBox.setHintTextColor(Theme.TEXT_MUTE);
+        filterBox.setTextColor(Theme.TEXT);
+        filterBox.setTextSize(14);
+        filterBox.setSingleLine(true);
+        filterBox.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int fpad = Theme.dp(this, 12);
+        filterBox.setPadding(fpad, fpad, fpad, fpad);
+        filterBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                appFilter = s.toString().trim().toLowerCase(Locale.US);
+                renderAppList(null);
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        v.addView(filterBox);
+        v.addView(Ui.spacer(this, 12));
+
+        appListView = Ui.column(this);
+        v.addView(appListView);
+        v.addView(Ui.spacer(this, 96));
+
+        swap(v);
+        buildAppPickerBar();
+        if (appsLoaded) {
+            renderAppList(null);
+        } else {
+            renderAppList("正在读取已安装应用…");
+            loadApps();
+        }
+    }
+
+    /** Compact pill switch row (same visual language as toggleRow, denser). */
+    private View compactToggle(final String title,
+                               final java.util.concurrent.atomic.AtomicBoolean holder,
+                               final Runnable onChanged) {
+        LinearLayout row = Ui.row(this);
+        row.setBackground(Theme.card(this));
+        int p = Theme.dp(this, 14);
+        row.setPadding(p, Theme.dp(this, 10), p, Theme.dp(this, 10));
+        TextView t = Ui.text(this, title, 13, Theme.TEXT, Theme.body());
+        row.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView track = new TextView(this);
+        track.setLayoutParams(new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 28)));
+        track.setClickable(true);
+        final Runnable paint = new Runnable() {
+            @Override public void run() {
+                boolean on = holder.get();
+                GradientDrawable d = Theme.round(MainActivity.this,
+                        on ? Theme.INK : Theme.SURFACE_HI, 100);
+                d.setStroke(Theme.dp(MainActivity.this, 1), on ? Theme.INK : Theme.LINE);
+                track.setBackground(d);
+                track.setText(on ? "●" : "○");
+                track.setTextColor(on ? Theme.ON_INK : Theme.TEXT_MUTE);
+                track.setTextSize(11);
+                track.setGravity(Gravity.CENTER);
+            }
+        };
+        paint.run();
+        track.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                holder.set(!holder.get());
+                paint.run();
+                if (onChanged != null) onChanged.run();
+            }
+        });
+        row.addView(track);
+        return row;
+    }
+
+    private void buildAppPickerBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Theme.roundStroke(this, Theme.SURFACE_HI, 0, Theme.LINE, 1));
+        int p = Theme.dp(this, 14);
+        bar.setPadding(p, p, p, p);
+        appBarText = Ui.text(this, "", 13, Theme.TEXT_DIM, Theme.body());
+        bar.addView(appBarText, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(Ui.hspacer(this, 10));
+        TextView clearSel = Ui.ghost(this, "清空选择");
+        clearSel.setOnClickListener(x -> {
+            appSelected.clear();
+            renderAppList(null);
+            updateAppBar();
+        });
+        bar.addView(clearSel);
+        bar.addView(Ui.hspacer(this, 10));
+        TextView pack = Ui.button(this, "添加到待发送", Theme.ACCENT, 0xFFFFFFFF);
+        pack.setTextSize(15);
+        int ph = Theme.dp(this, 18), pv = Theme.dp(this, 12);
+        pack.setPadding(ph, pv, ph, pv);
+        pack.setOnClickListener(x -> packSelectedApps());
+        Ui.press(pack);
+        bar.addView(pack);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        root.addView(bar, lp);
+        // Reuse the overlay-bar slot so clear() removes it on navigation.
+        rootBrowserBar = bar;
+        updateAppBar();
+    }
+
+    private void updateAppBar() {
+        if (appBarText != null) appBarText.setText("已选 " + appSelected.size() + " 个应用");
+    }
+
+    private void loadApps() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<AppEntry> loaded = new ArrayList<>();
+                try {
+                    PackageManager pm = getPackageManager();
+                    List<PackageInfo> pkgs = pm.getInstalledPackages(0);
+                    for (PackageInfo pi : pkgs) {
+                        if (pi.applicationInfo == null) continue;
+                        if (getPackageName().equals(pi.packageName)) continue;
+                        AppEntry e = new AppEntry();
+                        e.pkg = pi.packageName;
+                        CharSequence label = pi.applicationInfo.loadLabel(pm);
+                        e.label = label == null ? pi.packageName : label.toString();
+                        e.versionName = pi.versionName == null ? "" : pi.versionName;
+                        e.versionCode = Build.VERSION.SDK_INT >= 28
+                                ? pi.getLongVersionCode() : pi.versionCode;
+                        e.system = (pi.applicationInfo.flags
+                                & ApplicationInfo.FLAG_SYSTEM) != 0;
+                        e.sourceDir = pi.applicationInfo.sourceDir;
+                        e.splitDirs = pi.applicationInfo.splitSourceDirs;
+                        try {
+                            e.icon = pi.applicationInfo.loadIcon(pm);
+                        } catch (Exception ignored) {
+                            e.icon = null;
+                        }
+                        loaded.add(e);
+                    }
+                    java.util.Collections.sort(loaded, new java.util.Comparator<AppEntry>() {
+                        @Override public int compare(AppEntry a, AppEntry b) {
+                            int c = a.label.compareToIgnoreCase(b.label);
+                            return c != 0 ? c : a.pkg.compareToIgnoreCase(b.pkg);
+                        }
+                    });
+                } catch (Exception ignored) {
+                }
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        allApps = loaded;
+                        appsLoaded = true;
+                        if (appListView != null) renderAppList(null);
+                    }
+                });
+            }
+        }, "load-apps").start();
+    }
+
+    private void renderAppList(String status) {
+        if (appListView == null) return;
+        appListView.removeAllViews();
+        if (status != null) {
+            LinearLayout card = Ui.card(this);
+            card.addView(Ui.text(this, status, 13, Theme.TEXT_DIM, Theme.body()));
+            appListView.addView(card);
+            return;
+        }
+        List<AppEntry> shown = new ArrayList<>();
+        for (AppEntry e : allApps) {
+            if (e.system && !appShowSystem && !appSelected.contains(e.pkg)) continue;
+            if (!appFilter.isEmpty()
+                    && !e.label.toLowerCase(Locale.US).contains(appFilter)
+                    && !e.pkg.toLowerCase(Locale.US).contains(appFilter)) continue;
+            shown.add(e);
+        }
+        if (shown.isEmpty()) {
+            LinearLayout card = Ui.card(this);
+            card.addView(Ui.text(this, allApps.isEmpty()
+                            ? "没有读到已安装应用"
+                            : "没有匹配的应用（系统应用默认隐藏，可打开上方开关）",
+                    13, Theme.TEXT_MUTE, Theme.body()));
+            appListView.addView(card);
+            return;
+        }
+        final int cap = 300;
+        LinearLayout card = Ui.card(this);
+        int n = Math.min(shown.size(), cap);
+        for (int i = 0; i < n; i++) {
+            card.addView(appRow(shown.get(i)));
+            if (i < n - 1) card.addView(Ui.hairline(this, Theme.LINE_SOFT));
+        }
+        appListView.addView(card);
+        if (shown.size() > cap) {
+            appListView.addView(Ui.spacer(this, 10));
+            appListView.addView(Ui.text(this,
+                    "仅渲染前 " + cap + " 个（共 " + shown.size() + " 个），用上方搜索过滤。",
+                    11, Theme.TEXT_MUTE, Theme.body()));
+        }
+    }
+
+    private View appRow(final AppEntry e) {
+        LinearLayout r = Ui.row(this);
+        r.setPadding(0, Theme.dp(this, 8), 0, Theme.dp(this, 8));
+        final boolean[] on = {appSelected.contains(e.pkg)};
+        final TextView box = Ui.text(this, on[0] ? "☑" : "☐", 20,
+                on[0] ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE, Theme.body());
+        box.setPadding(Theme.dp(this, 4), Theme.dp(this, 6),
+                Theme.dp(this, 10), Theme.dp(this, 6));
+        r.addView(box);
+        if (e.icon != null) {
+            ImageView iv = new ImageView(this);
+            int size = Theme.dp(this, 40);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+            iv.setImageDrawable(e.icon);
+            r.addView(iv);
+            r.addView(Ui.hspacer(this, 12));
+        }
+        LinearLayout col = Ui.column(this);
+        TextView name = Ui.text(this, e.label, 14, Theme.TEXT, Theme.body());
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        col.addView(name);
+        col.addView(Ui.mono(this, e.pkg
+                        + (e.versionName.isEmpty() ? "" : " · v" + e.versionName)
+                        + (e.system ? " · 系统" : ""),
+                11, Theme.TEXT_MUTE));
+        r.addView(col, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r.setClickable(true);
+        r.setOnClickListener(x -> {
+            if (!appSelected.remove(e.pkg)) appSelected.add(e.pkg);
+            boolean now = appSelected.contains(e.pkg);
+            box.setText(now ? "☑" : "☐");
+            box.setTextColor(now ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE);
+            updateAppBar();
+        });
+        return r;
+    }
+
+    /** Enumerates the selected apps (zero staging) and appends them to picked. */
+    private void packSelectedApps() {
+        if (appSelected.isEmpty()) {
+            toast("先勾选要传输的应用");
+            return;
+        }
+        // Refuse duplicates already in the send list: a second bundle of the
+        // same package would get its meta.json renamed by manifest dedup and
+        // the receiver would no longer recognize it.
+        final List<AppBundle.PackSpec> specs = new ArrayList<>();
+        final List<String> already = new ArrayList<>();
+        for (AppEntry e : allApps) {
+            if (!appSelected.contains(e.pkg)) continue;
+            boolean dup = false;
+            for (Source src : picked) {
+                if ((AppBundle.BUNDLE_ROOT + "/" + e.pkg + "/" + AppBundle.META_NAME)
+                        .equals(src.relPath())) { dup = true; break; }
+            }
+            if (dup) { already.add(e.label); continue; }
+            AppBundle.PackSpec spec = new AppBundle.PackSpec(
+                    e.pkg, e.label, e.versionCode, e.versionName);
+            if (e.sourceDir != null) spec.apkPaths.add(e.sourceDir);
+            if (e.splitDirs != null) {
+                for (String split : e.splitDirs) {
+                    if (split != null) spec.apkPaths.add(split);
+                }
+            }
+            specs.add(spec);
+        }
+        if (specs.isEmpty()) {
+            toast(already.isEmpty() ? "所选应用读不到安装包路径"
+                    : "所选应用已在待发送列表中：" + already);
+            return;
+        }
+        final boolean includeCache = appIncludeCache.get();
+        final boolean forceStop = appForceStop.get();
+        final PrivilegeMode mode = sendMode;
+
+        // Progress screen (reuses phaseText so stage updates have a home).
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · 添加应用", null));
+        v.addView(Ui.spacer(this, 40));
+        LinearLayout card = Ui.card(this);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.addView(Ui.label(this, "正在枚举应用数据（零暂存）"));
+        card.addView(Ui.spacer(this, 14));
+        phaseText = Ui.text(this, "准备中…", 14, Theme.TEXT_DIM, Theme.body());
+        phaseText.setGravity(Gravity.CENTER);
+        card.addView(phaseText);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.text(this, "只读取目录元数据，不拷贝数据；文件多时需要一点时间。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        v.addView(card);
+        swap(v);
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String err = privShellError(mode);
+                    if (err != null) throw new Exception(err);
+                    final AppBundle.EnumAppsResult result = AppBundle.enumerateApps(
+                            specs, shellFor(mode), mode, levelFor(mode),
+                            includeCache, forceStop,
+                            new AppBundle.Progress() {
+                                @Override public void onStage(final String message) {
+                                    ui.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (phaseText != null) phaseText.setText(message);
+                                        }
+                                    });
+                                }
+                            });
+                    if (result.packed.isEmpty()) {
+                        throw new Exception(result.failures.isEmpty()
+                                ? "没有应用添加成功" : result.failures.get(0));
+                    }
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            picked.addAll(result.sources);
+                            pickedDirs.addAll(result.emptyDirs);
+                            appSelected.removeAll(result.packed);
+                            StringBuilder msg = new StringBuilder();
+                            msg.append("已添加 ").append(result.packed.size())
+                                    .append(" 个应用 · ").append(result.sources.size())
+                                    .append(" 个文件");
+                            if (result.skipped > 0) {
+                                msg.append("，跳过 ").append(result.skipped)
+                                        .append(" 项（链接/特殊文件/缓存）");
+                            }
+                            if (!result.notes.isEmpty()) {
+                                msg.append("；").append(result.notes.get(0));
+                                if (result.notes.size() > 1) {
+                                    msg.append(" 等 ").append(result.notes.size()).append(" 条提示");
+                                }
+                            }
+                            if (!result.failures.isEmpty()) {
+                                msg.append("；失败 ").append(result.failures.size())
+                                        .append(" 个：").append(result.failures.get(0));
+                            }
+                            if (!already.isEmpty()) {
+                                msg.append("；已在列表中跳过 ").append(already.size()).append(" 个");
+                            }
+                            toast(msg.toString());
+                            showSend();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("添加失败：" + e.getMessage());
+                            showAppPicker();
+                        }
+                    });
+                }
+            }
+        }, "enumerate-apps").start();
+    }
+
+    // ---------------------------------------------------------- Root browser
+
+    /** Privilege mode governing the browser (pick-dir is always Root). */
+    private PrivilegeMode browserMode() {
+        return rootBrowserPickDir ? PrivilegeMode.ROOT : sendMode;
+    }
+
+    /**
+     * Full-screen privileged file browser (Root or ADB). Send mode
+     * multi-selects files/folders into the send list; pick-dir mode chooses
+     * the Root receive directory. Only paths the local user navigates to
+     * here are ever handed to the privileged shell.
+     */
+    private void showRootBrowser(final boolean pickDir) {
+        rootBrowserPickDir = pickDir;
+        rootBrowserFilter = "";
+        clear();
+        LinearLayout v = Ui.column(this);
+        String who = browserMode() == PrivilegeMode.ROOT ? "Root" : "ADB";
+        v.addView(header(pickDir ? "Root 浏览 · 选接收目录" : who + " 浏览手机",
+                pickDir ? this::showSettings : this::showSend));
+        v.addView(Ui.spacer(this, 18));
+        v.addView(Ui.eyebrow(this, "BROWSER — PRIVILEGED"));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, pickDir ? "选择 Root 接收目录" : "用 " + who + " 浏览手机",
+                26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, pickDir
+                        ? "点文件夹进入，到底部点「选此目录」。接收文件会用 su 安装到这里。"
+                        : "点文件夹进入，点左侧方框整文件夹勾选；点文件勾选。已选跨目录保留。传输时直读原文件，零暂存。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 14));
+
+        // Quick-entry chips, horizontally scrollable on narrow screens.
+        HorizontalScrollView quickScroll = new HorizontalScrollView(this);
+        quickScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout quick = Ui.row(this);
+        final String[] quickPaths = browserMode() == PrivilegeMode.ROOT
+                ? new String[]{"/sdcard", "/data/data", "/data/app", "/data/local/tmp", "/"}
+                : new String[]{"/sdcard", "/storage/emulated/0/Android/data",
+                        "/data/local/tmp", "/data/app", "/"};
+        for (final String qp : quickPaths) {
+            TextView chip = Ui.chip(this, qp, Theme.ACCENT);
+            chip.setTextSize(12);
+            int ph = Theme.dp(this, 12), pv = Theme.dp(this, 8);
+            chip.setPadding(ph, pv, ph, pv);
+            chip.setClickable(true);
+            chip.setOnClickListener(x -> loadRootBrowser(qp));
+            quick.addView(chip);
+            quick.addView(Ui.hspacer(this, 8));
+        }
+        quickScroll.addView(quick);
+        v.addView(quickScroll);
+        v.addView(Ui.spacer(this, 14));
+
+        // Current path + parent/refresh.
+        LinearLayout pathCard = Ui.card(this);
+        rootBrowserPathText = Ui.mono(this, rootBrowserPath, 12, Theme.TEXT_DIM);
+        rootBrowserPathText.setTextIsSelectable(true);
+        pathCard.addView(rootBrowserPathText);
+        pathCard.addView(Ui.spacer(this, 10));
+        LinearLayout nav = Ui.row(this);
+        TextView up = Ui.ghost(this, "← 上一级");
+        up.setOnClickListener(x -> {
+            String parent = RootBrowser.parentOf(rootBrowserPath);
+            if (parent == null) toast("已经是根目录");
+            else loadRootBrowser(parent);
+        });
+        nav.addView(up, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nav.addView(Ui.hspacer(this, 10));
+        TextView refresh = Ui.ghost(this, "刷新");
+        refresh.setOnClickListener(x -> loadRootBrowser(rootBrowserPath));
+        nav.addView(refresh, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pathCard.addView(nav);
+        v.addView(pathCard);
+        v.addView(Ui.spacer(this, 12));
+
+        // In-directory name filter; re-renders only the list, keeps focus.
+        final EditText filterBox = new EditText(this);
+        filterBox.setHint("在当前目录内按名称过滤");
+        filterBox.setHintTextColor(Theme.TEXT_MUTE);
+        filterBox.setTextColor(Theme.TEXT);
+        filterBox.setTextSize(14);
+        filterBox.setSingleLine(true);
+        filterBox.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int fpad = Theme.dp(this, 12);
+        filterBox.setPadding(fpad, fpad, fpad, fpad);
+        filterBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                rootBrowserFilter = s.toString().trim().toLowerCase(Locale.US);
+                renderRootBrowserList(null);
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        v.addView(filterBox);
+        v.addView(Ui.spacer(this, 12));
+
+        rootBrowserList = Ui.column(this);
+        v.addView(rootBrowserList);
+        // Room for the overlay bottom bar.
+        v.addView(Ui.spacer(this, 96));
+
+        swap(v);
+        buildRootBrowserBar();
+
+        String start;
+        String savedDir = prefs.getString("root_dir", "");
+        if (pickDir && savedDir != null && savedDir.startsWith("/")) {
+            start = savedDir;
+        } else {
+            start = prefs.getString("root_browser_path", "/sdcard");
+            if (start == null || !start.startsWith("/")) start = "/sdcard";
+        }
+        loadRootBrowser(start);
+    }
+
+    /** Overlay bottom bar: selection summary + primary action. */
+    private void buildRootBrowserBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Theme.roundStroke(this, Theme.SURFACE_HI, 0, Theme.LINE, 1));
+        int p = Theme.dp(this, 14);
+        bar.setPadding(p, p, p, p);
+        rootBrowserBarText = Ui.text(this, "", 13, Theme.TEXT_DIM, Theme.body());
+        rootBrowserBarText.setMaxLines(1);
+        rootBrowserBarText.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        bar.addView(rootBrowserBarText, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(Ui.hspacer(this, 10));
+        if (rootBrowserPickDir) {
+            TextView choose = Ui.button(this, "选此目录", Theme.ACCENT, 0xFFFFFFFF);
+            choose.setTextSize(15);
+            int ph = Theme.dp(this, 18), pv = Theme.dp(this, 12);
+            choose.setPadding(ph, pv, ph, pv);
+            choose.setOnClickListener(x -> {
+                if (!rootBrowserLoadedOk) {
+                    toast("等目录加载成功后再选");
+                    return;
+                }
+                prefs.edit().putString("root_dir", rootBrowserPath).apply();
+                toast("Root 接收目录已设为 " + rootBrowserPath);
+                showSettings();
+            });
+            Ui.press(choose);
+            bar.addView(choose);
+        } else {
+            TextView clearSel = Ui.ghost(this, "清空选择");
+            clearSel.setOnClickListener(x -> {
+                rootBrowserSelected.clear();
+                renderRootBrowserList(null);
+                updateRootBrowserBar();
+            });
+            bar.addView(clearSel);
+            bar.addView(Ui.hspacer(this, 10));
+            TextView add = Ui.button(this, "添加到待发送", Theme.ACCENT, 0xFFFFFFFF);
+            add.setTextSize(15);
+            int ph = Theme.dp(this, 18), pv = Theme.dp(this, 12);
+            add.setPadding(ph, pv, ph, pv);
+            add.setOnClickListener(x -> {
+                if (rootBrowserSelected.isEmpty()) {
+                    toast("先勾选文件或文件夹");
+                    return;
+                }
+                addRootPaths(new ArrayList<>(rootBrowserSelected), true);
+            });
+            Ui.press(add);
+            bar.addView(add);
+        }
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        root.addView(bar, lp);
+        rootBrowserBar = bar;
+        updateRootBrowserBar();
+    }
+
+    private void updateRootBrowserBar() {
+        if (rootBrowserBarText == null) return;
+        rootBrowserBarText.setText(rootBrowserPickDir
+                ? rootBrowserPath
+                : "已选 " + rootBrowserSelected.size() + " 项");
+    }
+
+    /** Loads a directory in the background; first load may pop the su dialog. */
+    private void loadRootBrowser(final String path) {
+        final int gen = ++rootBrowserGen;
+        rootBrowserPath = path;
+        rootBrowserLoadedOk = false;
+        if (rootBrowserPathText != null) rootBrowserPathText.setText(path);
+        updateRootBrowserBar();
+        renderRootBrowserList(browserMode() == PrivilegeMode.ROOT
+                ? "正在用 Root 读取…（首次可能弹授权框）"
+                : "正在用 ADB 读取…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String err = privShellError(browserMode());
+                    if (err != null) throw new Exception(err);
+                    final RootBrowser.Result r =
+                            RootBrowser.list(path, shellFor(browserMode()));
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (gen != rootBrowserGen || rootBrowserList == null) return;
+                            rootBrowserEntries = r.entries;
+                            rootBrowserTruncated = r.truncated;
+                            rootBrowserLoadedOk = true;
+                            prefs.edit().putString("root_browser_path", path).apply();
+                            renderRootBrowserList(null);
+                            updateRootBrowserBar();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (gen != rootBrowserGen || rootBrowserList == null) return;
+                            rootBrowserEntries = new ArrayList<>();
+                            rootBrowserTruncated = false;
+                            renderRootBrowserError(e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "root-browser").start();
+    }
+
+    private void renderRootBrowserError(String message) {
+        if (rootBrowserList == null) return;
+        rootBrowserList.removeAllViews();
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, "读不了这个目录", 15, Theme.AMBER, Theme.display()));
+        card.addView(Ui.spacer(this, 8));
+        card.addView(Ui.text(this, message == null ? "未知错误" : message,
+                12, Theme.TEXT_DIM, Theme.body()));
+        card.addView(Ui.spacer(this, 12));
+        LinearLayout row = Ui.row(this);
+        TextView retry = Ui.ghost(this, "重试");
+        retry.setOnClickListener(x -> loadRootBrowser(rootBrowserPath));
+        row.addView(retry, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(Ui.hspacer(this, 10));
+        TextView auth = Ui.ghost(this, browserMode() == PrivilegeMode.ROOT
+                ? "请求 Root 授权"
+                : adbSource == AdbSource.SHIZUKU ? "请求 Shizuku 授权" : "连接 / 配对 ADB");
+        auth.setOnClickListener(x -> {
+            if (browserMode() == PrivilegeMode.ADB) {
+                if (adbSource == AdbSource.SHIZUKU) {
+                    String err = shizukuManager().requestPermission();
+                    if (err != null) {
+                        toast(err);
+                        if (!shizukuManager().openShizuku()) {
+                            setAdbSource(AdbSource.BUILTIN);
+                            toast("已切回内置无线调试，请配对/连接后重试");
+                        }
+                    }
+                } else if (adbManager().status() == AdbShellManager.Status.UNPAIRED) {
+                    showAdbPairDialog();
+                } else {
+                    adbConnectAsync();
+                }
+                return;
+            }
+            toast("正在请求 Root 授权…");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    RootShell.probe(true);
+                    ui.post(new Runnable() {
+                        @Override public void run() { loadRootBrowser(rootBrowserPath); }
+                    });
+                }
+            }, "root-browser-auth").start();
+        });
+        row.addView(auth, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row);
+        rootBrowserList.addView(card);
+    }
+
+    /** Renders entries (or a status line when {@code status} is non-null). */
+    private void renderRootBrowserList(String status) {
+        if (rootBrowserList == null) return;
+        rootBrowserList.removeAllViews();
+        if (status != null) {
+            LinearLayout card = Ui.card(this);
+            card.addView(Ui.text(this, status, 13, Theme.TEXT_DIM, Theme.body()));
+            rootBrowserList.addView(card);
+            return;
+        }
+        List<RootBrowser.Entry> shown = new ArrayList<>();
+        for (RootBrowser.Entry e : rootBrowserEntries) {
+            if (rootBrowserFilter.isEmpty()
+                    || e.name.toLowerCase(Locale.US).contains(rootBrowserFilter)) {
+                shown.add(e);
+            }
+        }
+        if (rootBrowserTruncated) {
+            rootBrowserList.addView(Ui.text(this,
+                    "条目超过 " + RootBrowser.MAX_ENTRIES + " 个，已截断显示；可用上方搜索缩小范围。",
+                    11, Theme.AMBER, Theme.body()));
+            rootBrowserList.addView(Ui.spacer(this, 10));
+        }
+        if (shown.isEmpty()) {
+            LinearLayout card = Ui.card(this);
+            card.addView(Ui.text(this, rootBrowserEntries.isEmpty()
+                            ? "空目录" : "没有名称包含「" + rootBrowserFilter + "」的条目",
+                    13, Theme.TEXT_MUTE, Theme.body()));
+            rootBrowserList.addView(card);
+            return;
+        }
+        final int cap = 500;
+        LinearLayout card = Ui.card(this);
+        int n = Math.min(shown.size(), cap);
+        for (int i = 0; i < n; i++) {
+            card.addView(rootBrowserRow(shown.get(i)));
+            if (i < n - 1) card.addView(Ui.hairline(this, Theme.LINE_SOFT));
+        }
+        rootBrowserList.addView(card);
+        if (shown.size() > cap) {
+            rootBrowserList.addView(Ui.spacer(this, 10));
+            rootBrowserList.addView(Ui.text(this,
+                    "仅渲染前 " + cap + " 项（共 " + shown.size() + " 项），用上方搜索过滤。",
+                    11, Theme.TEXT_MUTE, Theme.body()));
+        }
+    }
+
+    private View rootBrowserRow(final RootBrowser.Entry e) {
+        LinearLayout r = Ui.row(this);
+        r.setPadding(0, Theme.dp(this, 8), 0, Theme.dp(this, 8));
+
+        if (!rootBrowserPickDir) {
+            final TextView box = Ui.text(this,
+                    rootBrowserSelected.contains(e.path) ? "☑" : "☐",
+                    20, rootBrowserSelected.contains(e.path) ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE,
+                    Theme.body());
+            box.setPadding(Theme.dp(this, 4), Theme.dp(this, 6),
+                    Theme.dp(this, 10), Theme.dp(this, 6));
+            box.setClickable(true);
+            box.setOnClickListener(x -> {
+                toggleRootBrowserSelection(e.path);
+                boolean on = rootBrowserSelected.contains(e.path);
+                box.setText(on ? "☑" : "☐");
+                box.setTextColor(on ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE);
+            });
+            r.addView(box);
+        }
+
+        TextView glyph = Ui.text(this, e.isDir ? "▸" : "▪", 14,
+                e.isDir ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE, Theme.body());
+        glyph.setPadding(0, 0, Theme.dp(this, 8), 0);
+        r.addView(glyph);
+
+        LinearLayout col = Ui.column(this);
+        TextView name = Ui.text(this, e.name, 14, Theme.TEXT, Theme.body());
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        col.addView(name);
+        StringBuilder meta = new StringBuilder();
+        meta.append(e.isDir ? "文件夹" : Fmt.bytes(e.size));
+        if (e.isLink) meta.append(" · 链接");
+        if (e.mtime > 0) {
+            meta.append(" · ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                    .format(new Date(e.mtime)));
+        }
+        col.addView(Ui.mono(this, meta.toString(), 11, Theme.TEXT_MUTE));
+        r.addView(col, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (e.isDir) {
+            TextView chev = Ui.text(this, "›", 18, Theme.TEXT_MUTE, Theme.body());
+            chev.setPadding(Theme.dp(this, 8), 0, Theme.dp(this, 2), 0);
+            r.addView(chev);
+        }
+
+        if (rootBrowserPickDir && !e.isDir) r.setAlpha(0.45f);
+        r.setClickable(true);
+        r.setOnClickListener(x -> {
+            if (e.isDir) {
+                loadRootBrowser(e.path);
+            } else if (rootBrowserPickDir) {
+                toast("选目录模式：点文件夹进入，底部点「选此目录」");
+            } else {
+                toggleRootBrowserSelection(e.path);
+                renderRootBrowserList(null);
+            }
+        });
+        return r;
+    }
+
+    private void toggleRootBrowserSelection(String path) {
+        if (!rootBrowserSelected.remove(path)) rootBrowserSelected.add(path);
+        updateRootBrowserBar();
+    }
+
     /** Human path for the confirm screen: logical destination, not the temp staging dir. */
     private String displaySavePath(TransferEngine.Pull p) {
+        if (pullRootTarget != null) return pullRootTarget;
         if (perTransferDir != null) return perTransferDir;
         File g = Storage.globalCustom(this);
         if (g != null) return g.getAbsolutePath();
@@ -1037,8 +3098,41 @@ public class MainActivity extends Activity {
             applyPickedFolder(req, data);
             return;
         }
+        if (req == REQ_PICK_FOLDER && res == RESULT_OK && data != null && data.getData() != null) {
+            final Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) { }
+            toast("正在展开文件夹…");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        final FolderExpander.Result r =
+                                FolderExpander.expandTree(getContentResolver(), tree);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                picked.addAll(r.sources);
+                                pickedDirs.addAll(r.emptyDirs);
+                                toast("已添加 " + r.sources.size() + " 个文件"
+                                        + (r.emptyDirs.isEmpty() ? "" : "、" + r.emptyDirs.size() + " 个空目录")
+                                        + (r.skipped > 0 ? "，跳过 " + r.skipped + " 项" : ""));
+                                showSend();
+                            }
+                        });
+                    } catch (final Exception e) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                toast("展开文件夹失败：" + e.getMessage());
+                            }
+                        });
+                    }
+                }
+            }, "expand-folder").start();
+            return;
+        }
         if (req != REQ_PICK || res != RESULT_OK || data == null) return;
-        picked.clear();
+        int before = picked.size();
         try {
             if (data.getClipData() != null) {
                 int n = data.getClipData().getItemCount();
@@ -1052,17 +3146,147 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             toast("无法读取所选文件");
         }
-        if (picked.isEmpty()) toast("没有选中任何文件");
+        if (picked.size() == before) toast("没有选中任何文件");
         showSend();
     }
 
     private void startShare() {
-        if (picked.isEmpty()) return;
+        if (picked.isEmpty() && pickedDirs.isEmpty()) return;
+        if (sendTransport.isDirect()) {
+            if (Build.VERSION.SDK_INT < 26) {
+                toast("Direct 发送需要 Android 8.0 以上，已切回 LAN");
+                sendTransport = TransportMode.LAN;
+                prefs.edit().putString("send_transport", "lan").apply();
+                beginShare();
+                return;
+            }
+            ensureDirectPermissions(new Runnable() {
+                @Override public void run() { startDirectShare(); }
+            });
+            return;
+        }
+        beginShare();
+    }
+
+    /** Direct send: open the hotspot first, share only once it is up. */
+    private void startDirectShare() {
+        directStartCancelled = false;
+        showDirectStarting();
+        final PrivilegeMode mode = sendMode;
+        final String band = directBand;
+        final int bw = directBandwidth;
+        final boolean wpa3 = directWpa3;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    PrivShell shell = null;
+                    if (mode != PrivilegeMode.NORMAL) {
+                        String err = privShellError(mode);
+                        if (err != null) throw new Exception(err);
+                        shell = shellFor(mode);
+                    }
+                    final DirectHotspot.Session session = DirectHotspot.startSender(
+                            MainActivity.this, shell, band, bw, wpa3);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (directStartCancelled) {
+                                directSession = session;
+                                stopDirectSenderAsync();
+                                showSend();
+                                return;
+                            }
+                            directSession = session;
+                            residualSsid = null;
+                            beginShare();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!directStartCancelled) {
+                                showDirectFailed(e.getMessage());
+                            }
+                        }
+                    });
+                }
+            }
+        }, "direct-start").start();
+    }
+
+    private void showDirectStarting() {
+        screen = "send";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · Direct", () -> {
+            directStartCancelled = true;
+            showSend();
+        }));
+        v.addView(Ui.spacer(this, 40));
+        LinearLayout card = Ui.card(this);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.addView(Ui.label(this, "正在开启热点"));
+        card.addView(Ui.spacer(this, 12));
+        phaseText = Ui.text(this,
+                "开热点会断开本机 Wi-Fi；接收端连上后自动发现会话。",
+                13, Theme.TEXT_DIM, Theme.body());
+        phaseText.setGravity(Gravity.CENTER);
+        card.addView(phaseText);
+        v.addView(card);
+        v.addView(Ui.spacer(this, 26));
+        TextView cancel = Ui.ghost(this, "取消");
+        cancel.setOnClickListener(x -> {
+            directStartCancelled = true;
+            showSend();
+        });
+        v.addView(cancel);
+        swap(v);
+    }
+
+    private void showDirectFailed(String msg) {
+        screen = "send";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · Direct", this::showSend));
+        v.addView(Ui.spacer(this, 40));
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, "热点开启失败", 20, Theme.AMBER, Theme.display()));
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.text(this, msg == null ? "未知错误" : msg,
+                13, Theme.TEXT_DIM, Theme.body()));
+        card.addView(Ui.spacer(this, 8));
+        card.addView(Ui.text(this,
+                "常见原因：系统热点已开、定位服务关闭、权限未授予、运营商限制。"
+                        + "可重试，或切到 LAN 继续发送。",
+                12, Theme.TEXT_MUTE, Theme.body()));
+        v.addView(card);
+        v.addView(Ui.spacer(this, 22));
+        TextView retry = Ui.button(this, "重试开热点", Theme.ACCENT, 0xFFFFFFFF);
+        retry.setOnClickListener(x -> startDirectShare());
+        Ui.press(retry);
+        v.addView(retry);
+        v.addView(Ui.spacer(this, 10));
+        TextView lan = Ui.ghost(this, "切到 LAN 发送");
+        lan.setOnClickListener(x -> {
+            sendTransport = TransportMode.LAN;
+            prefs.edit().putString("send_transport", "lan").apply();
+            beginShare();
+        });
+        v.addView(lan);
+        v.addView(Ui.spacer(this, 10));
+        TextView back = Ui.ghost(this, "返回发送页");
+        back.setOnClickListener(x -> showSend());
+        v.addView(back);
+        swap(v);
+    }
+
+    private void beginShare() {
+        if (picked.isEmpty() && pickedDirs.isEmpty()) return;
         String code = Fmt.randomCode();
         TransferEngine.Share s;
         try {
             s = new TransferEngine.Share(new ArrayList<>(picked), deviceName, code,
                     TransferEngine.PORT, new ShareUi());
+            s.setDirs(new ArrayList<>(pickedDirs));
         } catch (Exception e) {
             toast("无法建立会话: " + e.getMessage());
             return;
@@ -1077,6 +3301,10 @@ public class MainActivity extends Activity {
     private final class ShareUi implements TransferEngine.Listener {
         @Override public void onState(String phase, String detail) {
             ui.post(() -> {
+                if ("peer-request".equals(phase)) {
+                    showPeerApproval(detail);
+                    return;
+                }
                 if (phaseText != null) phaseText.setText(detail);
                 if (share != null && ("sending".equals(phase) || "waiting".equals(phase))) {
                     // the waiting screen already shows code; swap to live once accepted
@@ -1097,15 +3325,50 @@ public class MainActivity extends Activity {
         @Override public void onFinished(boolean ok, String msg) {
             ui.post(() -> {
                 lastResult = msg;
+                stopDirectSenderAsync();
+                closeSendShell();
                 showResult(ok, msg, false);
             });
         }
     }
 
+    /** Sender-side approval: manifest/token go out only after this dialog. */
+    private void showPeerApproval(String detail) {
+        final TransferEngine.Share s = share;
+        if (s == null) return;
+        String name = detail;
+        String ip = "";
+        int bar = detail.lastIndexOf('|');
+        if (bar >= 0) {
+            name = detail.substring(0, bar);
+            ip = detail.substring(bar + 1);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("设备请求连接")
+                .setMessage(name + (ip.isEmpty() ? "" : "（" + ip + "）")
+                        + "\n\n批准后才会把文件清单发给对方。60 秒内未操作将自动拒绝。")
+                .setPositiveButton("批准", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { s.approvePeer(); }
+                })
+                .setNegativeButton("拒绝", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { s.rejectPeer(); }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    @Override public void onCancel(DialogInterface d) { s.rejectPeer(); }
+                })
+                .show();
+        if (phaseText != null) phaseText.setText("等待你批准 " + name + " 的连接…");
+    }
+
     private void showShareWaiting(TransferEngine.Share s) {
         clear();
         LinearLayout v = Ui.column(this);
-        v.addView(header("发送 · 等待连接", () -> { if (s != null) s.cancel(); showHome(); }));
+        v.addView(header("发送 · 等待连接", () -> {
+            if (s != null) s.cancel();
+            stopDirectSenderAsync();
+            closeSendShell();
+            showHome();
+        }));
         v.addView(Ui.spacer(this, 34));
 
         LinearLayout card = Ui.card(this);
@@ -1115,18 +3378,48 @@ public class MainActivity extends Activity {
 
         final String[] code = {null};
         // code is captured from the share object via reflection-free accessor
-        TextView big = Ui.text(this, s.code(), 44, Theme.ACCENT, Theme.mono());
+        TextView big = Ui.text(this, s.code(), 44, Theme.ACCENT_DEEP, Theme.mono());
         big.setLetterSpacing(0.22f);
         big.setGravity(Gravity.CENTER);
         card.addView(big);
 
         card.addView(Ui.spacer(this, 12));
-        String ip = Fmt.localIpv4();
+        String ip = directSession != null && directSession.ip != null
+                ? directSession.ip : Fmt.localIpv4();
         TextView addr = Ui.text(this, (ip == null ? "无局域网地址" : ip + " : " + s.port),
                 13, Theme.TEXT_DIM, Theme.mono());
         addr.setGravity(Gravity.CENTER);
         card.addView(addr);
         v.addView(card);
+
+        if (directSession != null) {
+            v.addView(Ui.spacer(this, 16));
+            LinearLayout hs = Ui.darkCard(this);
+            hs.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextView hsLabel = Ui.label(this,
+                    directSession.method == DirectHotspot.Method.WIFI_P2P
+                            ? "Wi-Fi Direct 组 · 让接收端连接"
+                            : "Direct 热点 · 让接收端连接");
+            hsLabel.setTextColor(Theme.DARK_DIM);
+            hs.addView(hsLabel);
+            hs.addView(Ui.spacer(this, 10));
+            TextView ssidText = Ui.text(this, directSession.ssid,
+                    24, Theme.DARK_TEXT, Theme.mono());
+            ssidText.setGravity(Gravity.CENTER);
+            hs.addView(ssidText);
+            hs.addView(Ui.spacer(this, 6));
+            TextView passText = Ui.text(this, "密码  " + directSession.passphrase,
+                    20, Theme.NEON, Theme.mono());
+            passText.setGravity(Gravity.CENTER);
+            passText.setLetterSpacing(0.08f);
+            hs.addView(passText);
+            hs.addView(Ui.spacer(this, 10));
+            TextView link = Ui.mono(this, directSession.linkLabel(),
+                    11, Theme.DARK_DIM);
+            link.setGravity(Gravity.CENTER);
+            hs.addView(link);
+            v.addView(hs);
+        }
 
         v.addView(Ui.spacer(this, 22));
 
@@ -1137,7 +3430,10 @@ public class MainActivity extends Activity {
         dot.setLayoutParams(new LinearLayout.LayoutParams(Theme.dp(this, 8), Theme.dp(this, 8)));
         pulse.addView(dot);
         pulse.addView(Ui.hspacer(this, 10));
-        phaseText = Ui.text(this, "正在局域网广播，等待接收端…", 13, Theme.TEXT_DIM, Theme.body());
+        phaseText = Ui.text(this, directSession != null
+                        ? "热点已开启，等待接收端加入并连接…"
+                        : "正在局域网广播，等待接收端…",
+                13, Theme.TEXT_DIM, Theme.body());
         pulse.addView(phaseText);
         pulse.setGravity(Gravity.CENTER);
         v.addView(pulse);
@@ -1148,12 +3444,20 @@ public class MainActivity extends Activity {
 
         v.addView(Ui.spacer(this, 26));
         v.addView(Ui.text(this,
-                "接收端打开 ShareBridge → 接收，通常会自动出现这个会话；也可以输入上面的配对码。",
+                directSession != null
+                        ? "接收端打开 ShareBridge → 接收 → Direct，填上面的热点名与密码连接；"
+                                + "发现会话后仍需你批准对方设备。"
+                        : "接收端打开 ShareBridge → 接收，点选这个会话连接；连接后需要你批准对方设备。也可以让对方输入你的 IP 与上面的配对码。",
                 12, Theme.TEXT_MUTE, Theme.body()));
 
         v.addView(Ui.spacer(this, 26));
         TextView stop = Ui.ghost(this, "取消分享");
-        stop.setOnClickListener(x -> { s.cancel(); showHome(); });
+        stop.setOnClickListener(x -> {
+            s.cancel();
+            stopDirectSenderAsync();
+            closeSendShell();
+            showHome();
+        });
         v.addView(stop);
 
         swap(v);
@@ -1162,22 +3466,28 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- receive
 
     private void showReceive() {
+        screen = "receive";
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header("接收", this::showHome));
         v.addView(Ui.spacer(this, 26));
-
+        v.addView(Ui.eyebrow(this, "02 — RECEIVE"));
+        v.addView(Ui.spacer(this, 10));
         v.addView(Ui.text(this, "接收文件", 28, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 8));
-        v.addView(Ui.text(this, "选择附近的分享，或输入发送端显示的配对码。",
+        v.addView(Ui.text(this, "选择附近的分享（发送端需批准你的设备），或输入发送端 IP 与配对码。",
                 13, Theme.TEXT_DIM, Theme.body()));
-        v.addView(Ui.spacer(this, 22));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(privilegeCard(false, this::showReceive));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(transportCard(false, this::showReceive));
+        v.addView(Ui.spacer(this, 16));
 
         LinearLayout near = Ui.card(this);
         LinearLayout head = Ui.row(this);
         head.addView(Ui.label(this, "附近的分享"));
         head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView rescan = Ui.mono(this, "刷新", 11, Theme.ACCENT);
+        TextView rescan = Ui.mono(this, "刷新", 11, Theme.ACCENT_DEEP);
         rescan.setClickable(true);
         rescan.setOnClickListener(x -> { discovered.clear(); showReceive(); });
         head.addView(rescan);
@@ -1192,7 +3502,11 @@ public class MainActivity extends Activity {
         if (live.isEmpty()) {
             near.addView(Ui.text(this, "正在搜索…", 13, Theme.TEXT_MUTE, Theme.body()));
             near.addView(Ui.spacer(this, 6));
-            near.addView(Ui.mono(this, "保持两台设备在同一 Wi-Fi", 11, Theme.TEXT_MUTE));
+            near.addView(Ui.mono(this, recvTransport.isDirect()
+                            ? (directBound ? "已连热点，等待发送端广播…"
+                                    : "先在上方连接发送端热点")
+                            : "保持两台设备在同一 Wi-Fi",
+                    11, Theme.TEXT_MUTE));
         } else {
             for (int i = 0; i < live.size(); i++) {
                 final Discovered d = live.get(i);
@@ -1200,12 +3514,12 @@ public class MainActivity extends Activity {
                 r.setPadding(0, Theme.dp(this, 10), 0, Theme.dp(this, 10));
                 LinearLayout col = Ui.column(this);
                 col.addView(Ui.text(this, d.name, 14, Theme.TEXT, Theme.display()));
-                col.addView(Ui.mono(this, d.code + " · " + d.count + " 个文件 · " + d.host,
+                col.addView(Ui.mono(this, d.count + " 个文件 · " + d.host,
                         11, Theme.TEXT_MUTE));
                 r.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 TextView go = Ui.chip(this, "连接", Theme.ACCENT);
                 go.setClickable(true);
-                go.setOnClickListener(x -> connect(d.host, d.port, d.code, d.name));
+                go.setOnClickListener(x -> connect(d.host, d.port, "", d.name));
                 r.addView(go);
                 near.addView(r);
                 if (i < live.size() - 1) near.addView(Ui.hairline(this, Theme.LINE_SOFT));
@@ -1243,6 +3557,9 @@ public class MainActivity extends Activity {
         hostBox.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         hostBox.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
         hostBox.setPadding(p, p, p, p);
+        if (recvTransport.isDirect() && directGateway != null) {
+            hostBox.setText(directGateway);
+        }
         manual.addView(hostBox);
 
         manual.addView(Ui.spacer(this, 14));
@@ -1271,9 +3588,173 @@ public class MainActivity extends Activity {
         swap(v);
     }
 
+
+    /** Receiver Direct: join sender hotspot, bind process, await beacon. */
+    private void joinDirectReceiver() {
+        if (Build.VERSION.SDK_INT < 29) {
+            toast("Android 10 以下请手动连热点后用 LAN 模式接收");
+            return;
+        }
+        final String ssid = directSsidBox == null ? ""
+                : directSsidBox.getText().toString().trim();
+        final String pass = directPassBox == null ? ""
+                : directPassBox.getText().toString().trim();
+        if (ssid.isEmpty()) { toast("请输入发送端热点名"); return; }
+        if (pass.length() < 8) { toast("热点密码至少 8 位"); return; }
+        prefs.edit().putString("direct_ssid", ssid)
+                .putString("direct_pass", pass).apply();
+        ensureDirectPermissions(new Runnable() {
+            @Override public void run() {
+                directJoinRetriedWpa3 = false;
+                directP2pTried = false;
+                joinDirectReceiverNow(ssid, pass, false);
+            }
+        });
+    }
+
+    /** Shared success path for P2P-group and hotspot joins. */
+    private void onDirectJoined(final String ssid, final String gatewayGuess,
+                                final boolean viaP2p) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                directBound = true;
+                directJoinedSsid = ssid;
+                directGateway = gatewayGuess;
+                setDirectRecvStatus(
+                        "已连接" + (viaP2p ? " Wi-Fi Direct 组 " : "热点 ")
+                                + ssid + "，正在搜索发送端…"
+                                + (gatewayGuess == null ? ""
+                                        : "（发送端 " + gatewayGuess + "）"),
+                        Theme.GREEN);
+                startDirectProbes();
+                // Beacon timeout: manual-IP escape hatch.
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (directBound && pull == null
+                                && "receive".equals(screen)) {
+                            setDirectRecvStatus(
+                                    "已连通但未发现发送端广播。可在下方手动配对填发送端 IP"
+                                            + (directGateway == null ? ""
+                                                    : " " + directGateway)
+                                            + " 与发送端配对码。",
+                                    Theme.AMBER);
+                        }
+                    }
+                }, 12_000);
+            }
+        });
+    }
+
+    private void joinDirectReceiverNow(final String ssid, final String pass,
+                                       final boolean wpa3) {
+        leaveDirectReceiver();
+        discovered.clear();
+        // DIRECT- SSID: join as a Wi-Fi Direct group first, fall back
+        // to the WifiNetworkSpecifier hotspot path on failure.
+        if (!directP2pTried
+                && DirectConfig.receiverPlan(Build.VERSION.SDK_INT, ssid)
+                        == DirectConfig.ReceiverPlan.P2P_THEN_SPECIFIER) {
+            directP2pTried = true;
+            setDirectRecvStatus("正在加入 Wi-Fi Direct 组 " + ssid + "…",
+                    Theme.TEXT_DIM);
+            try {
+                directP2pJoin = DirectHotspot.joinP2p(this, ssid, pass,
+                        new DirectHotspot.JoinListener() {
+                            @Override public void onJoined(
+                                    android.net.Network network,
+                                    String gatewayGuess) {
+                                onDirectJoined(ssid, gatewayGuess, true);
+                            }
+
+                            @Override public void onJoinFailed(
+                                    final String message) {
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        setDirectRecvStatus(
+                                                "Wi-Fi Direct 加入失败（" + message
+                                                        + "），改用热点方式重试…",
+                                                Theme.TEXT_DIM);
+                                        joinDirectReceiverNow(ssid, pass, false);
+                                    }
+                                });
+                            }
+
+                            @Override public void onLost() { }
+                        });
+            } catch (Exception e) {
+                setDirectRecvStatus("Wi-Fi Direct 加入失败：" + e.getMessage()
+                        + "，改用热点方式重试…", Theme.TEXT_DIM);
+                joinDirectReceiverNow(ssid, pass, false);
+            }
+            return;
+        }
+        setDirectRecvStatus("正在加入热点 " + ssid + "（系统弹窗请确认）…", Theme.TEXT_DIM);
+        try {
+            directJoinCallback = DirectHotspot.join(this, ssid, pass, wpa3,
+                    new DirectHotspot.JoinListener() {
+                        @Override public void onJoined(
+                                final android.net.Network network,
+                                final String gatewayGuess) {
+                            onDirectJoined(ssid, gatewayGuess, false);
+                        }
+
+                        @Override public void onJoinFailed(final String message) {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (!directJoinRetriedWpa3 && !wpa3) {
+                                        // Sender may be WPA3-only (e.g. 6GHz):
+                                        // retry once with the SAE specifier.
+                                        directJoinRetriedWpa3 = true;
+                                        setDirectRecvStatus(
+                                                "WPA2 加入失败，改用 WPA3 重试…",
+                                                Theme.TEXT_DIM);
+                                        joinDirectReceiverNow(ssid, pass, true);
+                                        return;
+                                    }
+                                    leaveDirectReceiver();
+                                    setDirectRecvStatus(message, Theme.AMBER);
+                                    toast(message);
+                                }
+                            });
+                        }
+
+                        @Override public void onLost() {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (pull == null) {
+                                        leaveDirectReceiver();
+                                        setDirectRecvStatus(
+                                                "热点连接已断开，可重新连接。", Theme.AMBER);
+                                    }
+                                }
+                            });
+                        }
+                    });
+        } catch (Exception e) {
+            setDirectRecvStatus("加入热点失败：" + e.getMessage(), Theme.AMBER);
+        }
+    }
+
     private void connect(String host, int port, String code, String senderName) {
         perTransferDir = null;
-        File dest = resolveReceiveDir(null);
+        pullRootTarget = null;
+        pullStageDir = null;
+        pullBundlePkgs = new ArrayList<>();
+        pullBundleRestore.set(true);
+        pullBundleRestoreActive = false;
+        File dest;
+        if (rootReceiveReady()) {
+            // Root receive: land in app staging first, su-install on success.
+            pullRootTarget = prefs.getString("root_dir", "");
+            File ext = getExternalFilesDir(null);
+            pullStageDir = new File(new File(ext == null ? getFilesDir() : ext, "root-recv"),
+                    System.currentTimeMillis() + "-" + System.nanoTime());
+            pullStageDir.mkdirs();
+            dest = pullStageDir;
+            lastLogicalSaveDir = new File(pullRootTarget);
+        } else {
+            dest = resolveReceiveDir(null);
+        }
         TransferEngine.Pull p = new TransferEngine.Pull(host, port, code, dest, deviceName, connSetting, new PullUi());
         pull = p;
         pullThread = new Thread(p, "pull");
@@ -1317,19 +3798,417 @@ public class MainActivity extends Activity {
             ui.post(() -> paintProgress(done, total, bps, conns));
         }
         @Override public void onItemDone(TransferEngine.Item item) { }
-        @Override public void onFinished(boolean ok, String msg) {
+        @Override public void onFinished(final boolean ok, final String msg) {
             ui.post(() -> {
                 lastResult = msg;
+                leaveDirectReceiver();
+                if (ok && pullBundleRestoreActive && pullStageDir != null) {
+                    restoreAppBundles(msg);
+                    return;
+                }
+                if (ok && pullRootTarget != null && pullStageDir != null) {
+                    installRootReceived(msg);
+                    return;
+                }
                 if (ok) exportReceived();
                 showResult(ok, msg, true);
             });
         }
     }
 
+    /** su-installs the staged receive into the locally preset Root directory. */
+    private void installRootReceived(final String baseMsg) {
+        final String target = pullRootTarget;
+        final File stage = pullStageDir;
+        if (phaseText != null) phaseText.setText("正在用 Root 安装到 " + target + " …");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                StringBuilder cmd = new StringBuilder();
+                cmd.append("mkdir -p ").append(RootShell.quote(target));
+                cmd.append(" && cp -a ").append(RootShell.quote(stage.getAbsolutePath() + "/."))
+                        .append(" ").append(RootShell.quote(target + "/"));
+                // Make only this transfer's top-level entries world-readable.
+                File[] kids = stage.listFiles();
+                if (kids != null) {
+                    for (File k : kids) {
+                        cmd.append(" && chmod -R a+rX ")
+                                .append(RootShell.quote(target + "/" + k.getName()));
+                    }
+                }
+                final RootShell.Result r = RootShell.exec(cmd.toString());
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (r.ok()) {
+                            SelfTest.cleanup(stage);
+                            String msg = baseMsg + "\n已用 Root 安装到 " + target;
+                            lastResult = msg;
+                            showResult(true, msg, true);
+                            pullRootTarget = null;
+                            pullStageDir = null;
+                        } else {
+                            String msg = baseMsg + "\nRoot 安装失败（" + r.describe()
+                                    + "），文件保留在暂存目录：" + stage.getAbsolutePath();
+                            lastResult = msg;
+                            showResult(false, msg, true);
+                        }
+                    }
+                });
+            }
+        }, "root-install").start();
+    }
+
+    /**
+     * App-bundle receive, gated by receive privilege mode. Every mode is
+     * strictly per app: install this app, immediately place its data
+     * directories into position, then the next app.
+     * NORMAL = system installer confirmation, then external dirs placed
+     * directly when "all files access" is granted (internal cannot be);
+     * ADB = silent install + external dirs; ROOT / Shizuku uid0 = all dirs.
+     * The bundle tree is kept (staging or save destination) whenever
+     * anything was not placed, and its path is reported.
+     */
+    private void restoreAppBundles(final String baseMsg) {
+        final File stage = pullStageDir;
+        final PrivilegeMode mode = recvMode;
+        if (phaseText != null) {
+            phaseText.setText(mode == PrivilegeMode.NORMAL
+                    ? "正在通过系统安装器逐个安装，装好直接放置数据目录…"
+                    : "正在逐个安装应用，装好直接放置数据目录…");
+        }
+        final AppBundle.Progress progress = new AppBundle.Progress() {
+            @Override public void onStage(final String message) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (phaseText != null) phaseText.setText(message);
+                    }
+                });
+            }
+        };
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final AppBundle.RestoreResult result;
+                if (mode == PrivilegeMode.NORMAL) {
+                    result = installBundlesNormal(stage, progress);
+                } else {
+                    String err = privShellError(mode);
+                    if (err != null) {
+                        result = new AppBundle.RestoreResult();
+                        result.allOk = false;
+                        result.keepStaging = true;
+                        result.lines.add(err + "，未安装、未放置数据目录");
+                    } else {
+                        result = AppBundle.restoreAll(stage, shellFor(mode), mode,
+                                levelFor(mode), progress);
+                    }
+                }
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        String msg = baseMsg + "\n" + result.text();
+                        if (result.allOk && !result.keepStaging) {
+                            SelfTest.cleanup(stage);
+                            msg += "\n应用已逐个安装，数据目录已直接放到对应位置"
+                                    + "（逐应用明细见上）。";
+                            lastResult = msg;
+                            showResult(true, msg, true);
+                            pullStageDir = null;
+                            pullBundleRestoreActive = false;
+                        } else {
+                            msg += "\n未放置的数据包保留在："
+                                    + (result.keepPath != null ? result.keepPath
+                                            : stage.getAbsolutePath());
+                            lastResult = msg;
+                            showResult(result.allOk, msg, true);
+                            if (result.keepPath != null) {
+                                // Bundle tree already moved to the save
+                                // destination; staging holds nothing else
+                                // we still need.
+                                SelfTest.cleanup(stage);
+                                pullStageDir = null;
+                                pullBundleRestoreActive = false;
+                            } else if (result.allOk) {
+                                pullStageDir = null;
+                                pullBundleRestoreActive = false;
+                            }
+                        }
+                    }
+                });
+            }
+        }, "app-bundle-restore").start();
+    }
+
+    /**
+     * NORMAL-mode bundle handling, strictly per app: PackageInstaller
+     * session (base + splits, user confirms in the system UI), and on
+     * success immediately place the external data directories into
+     * position when "all files access" is granted. Internal data cannot
+     * be placed at this level. Anything not placed keeps the bundle tree,
+     * moved to the user-visible save destination with its path reported.
+     */
+    private AppBundle.RestoreResult installBundlesNormal(
+            File stage, AppBundle.Progress progress) {
+        AppBundle.RestoreResult result = new AppBundle.RestoreResult();
+        List<AppBundle.BundleInfo> bundles;
+        try {
+            bundles = AppBundle.listBundles(stage);
+        } catch (Exception e) {
+            result.allOk = false;
+            result.keepStaging = true;
+            result.lines.add("应用数据包无效：" + e.getMessage());
+            return result;
+        }
+        if (bundles.isEmpty()) {
+            result.allOk = false;
+            result.lines.add("未找到应用数据包");
+            return result;
+        }
+        final boolean allFiles = Storage.hasAllFilesAccess(this);
+        boolean anythingKept = false;
+        for (AppBundle.BundleInfo bundle : bundles) {
+            String label = bundle.meta.label == null || bundle.meta.label.isEmpty()
+                    ? bundle.meta.pkg : bundle.meta.label;
+            try {
+                List<File> apks = bundle.apkFiles();
+                if (progress != null) {
+                    progress.onStage("正在安装 " + label + "（" + bundle.meta.pkg
+                            + "），请在系统安装器中确认…");
+                }
+                String error = installViaPackageInstaller(bundle.meta.pkg, apks);
+                if (error != null) {
+                    // Install failed: skip this app's data placement, keep
+                    // the bundle, continue with the next app.
+                    result.allOk = false;
+                    anythingKept = true;
+                    result.lines.add(label + "（" + bundle.meta.pkg + "）：安装失败 - "
+                            + error + "；数据目录未放置，数据包保留");
+                    continue;
+                }
+                result.lines.add(label + "（" + bundle.meta.pkg + "）：安装成功"
+                        + (apks.size() > 1
+                                ? "（含 " + (apks.size() - 1) + " 个 split）" : ""));
+                boolean hasExternal = false;
+                boolean hasInternal = false;
+                for (String dir : AppBundle.DIR_NAMES) {
+                    if (!Boolean.TRUE.equals(bundle.meta.dirs.get(dir))) continue;
+                    if (PrivilegeMode.isInternalBundleDir(dir)) hasInternal = true;
+                    else hasExternal = true;
+                }
+                if (allFiles && hasExternal) {
+                    AppBundle.PlacementResult placed =
+                            AppBundle.placeExternalDirsNormal(bundle, progress);
+                    result.lines.addAll(placed.lines);
+                    result.lines.add("  已放置：" + (placed.placed.isEmpty()
+                            ? "（无外部数据目录）" : joinLines(placed.placed)));
+                    if (!placed.notPlaced.isEmpty()) {
+                        anythingKept = true;
+                        result.lines.add("  未放置：" + joinLines(placed.notPlaced)
+                                + "，数据包保留");
+                    }
+                } else {
+                    if (hasExternal) {
+                        anythingKept = true;
+                        result.lines.add("  未放置：外部数据目录（未授予"
+                                + "「所有文件访问」，普通权限写不了 Android/data、"
+                                + "obb 等位置；授权后可直接放置，或切 ADB/Root "
+                                + "接收），数据包保留");
+                    } else {
+                        result.lines.add("  已放置：（无外部数据目录）");
+                    }
+                    if (hasInternal) {
+                        anythingKept = true;
+                        result.lines.add("  未放置：internal-data/user-de"
+                                + "（普通权限放不了内部数据，需 Root 或 "
+                                + "Shizuku uid0），数据包保留");
+                    }
+                }
+            } catch (Exception e) {
+                result.allOk = false;
+                anythingKept = true;
+                result.lines.add(label + "（" + bundle.meta.pkg + "）：安装失败 - "
+                        + e.getMessage() + "；数据目录未放置，数据包保留");
+            }
+        }
+        if (anythingKept) {
+            // Keep the bundle tree where the user can find it.
+            try {
+                File destRoot = resolveReceiveDir(perTransferDir);
+                File src = new File(stage, AppBundle.BUNDLE_ROOT);
+                File dst = new File(destRoot, AppBundle.BUNDLE_ROOT);
+                File moved = src.isDirectory() ? moveTree(src, dst) : null;
+                if (moved != null) {
+                    result.keepPath = moved.getAbsolutePath();
+                    result.lines.add("  未放置的数据包已保存到 " + result.keepPath);
+                } else {
+                    result.keepStaging = true;
+                }
+            } catch (Exception e) {
+                result.keepStaging = true;
+            }
+        }
+        return result;
+    }
+
+    private static String joinLines(List<String> parts) {
+        StringBuilder b = new StringBuilder();
+        for (String p : parts) {
+            if (b.length() > 0) b.append("；");
+            b.append(p);
+        }
+        return b.toString();
+    }
+
+    /** Moves src to dst (renamed on collision); returns actual dst or null. */
+    private File moveTree(File src, File dst) {
+        if (dst.exists()) {
+            dst = new File(dst.getParentFile(),
+                    dst.getName() + "-" + System.currentTimeMillis());
+        }
+        if (src.renameTo(dst)) return dst;
+        // Cross-filesystem fallback: copy then delete.
+        try {
+            copyTree(src, dst);
+            SelfTest.cleanup(src);
+            return dst;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void copyTree(File src, File dst) throws Exception {
+        if (src.isDirectory()) {
+            if (!dst.isDirectory() && !dst.mkdirs()) {
+                throw new Exception("无法创建目录 " + dst);
+            }
+            File[] kids = src.listFiles();
+            if (kids != null) {
+                for (File k : kids) copyTree(k, new File(dst, k.getName()));
+            }
+            return;
+        }
+        InputStream in = new FileInputStream(src);
+        try {
+            java.io.OutputStream out = new java.io.FileOutputStream(dst);
+            try {
+                byte[] buf = new byte[128 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            } finally {
+                out.close();
+            }
+        } finally {
+            in.close();
+        }
+        dst.setLastModified(src.lastModified());
+    }
+
+    /**
+     * One PackageInstaller session for base+splits. Blocks the calling
+     * (background) thread until the system reports a result; the user
+     * confirmation activity is launched from the result receiver.
+     * Returns null on success, an error message otherwise.
+     */
+    private String installViaPackageInstaller(String pkg, List<File> apks) {
+        android.content.pm.PackageInstaller installer =
+                getPackageManager().getPackageInstaller();
+        android.content.pm.PackageInstaller.SessionParams params =
+                new android.content.pm.PackageInstaller.SessionParams(
+                        android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        try {
+            params.setAppPackageName(pkg);
+        } catch (Exception ignored) {
+        }
+        int sessionId;
+        try {
+            sessionId = installer.createSession(params);
+        } catch (Exception e) {
+            return "无法创建安装会话：" + e.getMessage();
+        }
+        final CountDownLatch done = new CountDownLatch(1);
+        final String[] outcome = new String[1];
+        final String action = "com.sharebridge.app.INSTALL_RESULT." + sessionId;
+        android.content.BroadcastReceiver receiver =
+                new android.content.BroadcastReceiver() {
+                    @Override public void onReceive(Context context, Intent intent) {
+                        int status = intent.getIntExtra(
+                                android.content.pm.PackageInstaller.EXTRA_STATUS, -1);
+                        if (status == android.content.pm.PackageInstaller
+                                .STATUS_PENDING_USER_ACTION) {
+                            Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                            if (confirm != null) {
+                                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                try {
+                                    startActivity(confirm);
+                                } catch (Exception e) {
+                                    outcome[0] = "无法打开系统安装确认：" + e.getMessage();
+                                    done.countDown();
+                                }
+                            }
+                            return;
+                        }
+                        if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                            outcome[0] = null;
+                        } else {
+                            String message = intent.getStringExtra(
+                                    android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+                            outcome[0] = message == null
+                                    ? "系统安装器状态 " + status : message;
+                        }
+                        done.countDown();
+                    }
+                };
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, new android.content.IntentFilter(action),
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(receiver, new android.content.IntentFilter(action));
+            }
+        } catch (Exception e) {
+            return "无法注册安装结果接收：" + e.getMessage();
+        }
+        android.content.pm.PackageInstaller.Session session = null;
+        try {
+            session = installer.openSession(sessionId);
+            for (File apk : apks) {
+                java.io.OutputStream out =
+                        session.openWrite(apk.getName(), 0, apk.length());
+                InputStream in = new FileInputStream(apk);
+                try {
+                    byte[] buf = new byte[128 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    session.fsync(out);
+                } finally {
+                    in.close();
+                    out.close();
+                }
+            }
+            Intent resultIntent = new Intent(action);
+            resultIntent.setPackage(getPackageName());
+            int flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 31) {
+                flags |= android.app.PendingIntent.FLAG_MUTABLE;
+            }
+            android.app.PendingIntent pending = android.app.PendingIntent
+                    .getBroadcast(this, sessionId, resultIntent, flags);
+            session.commit(pending.getIntentSender());
+            session.close();
+            session = null;
+            if (!done.await(10, TimeUnit.MINUTES)) return "等待系统安装确认超时";
+            return outcome[0];
+        } catch (Exception e) {
+            return e.getMessage();
+        } finally {
+            if (session != null) {
+                try { session.abandon(); } catch (Exception ignored) { }
+            }
+            try { unregisterReceiver(receiver); } catch (Exception ignored) { }
+        }
+    }
+
     private void showPullConnecting(String host, String code, String senderName) {
         clear();
         LinearLayout v = Ui.column(this);
-        v.addView(header("接收 · 连接中", () -> { if (pull != null) pull.cancel(); showReceive(); }));
+        v.addView(header("接收 · 连接中", () -> { if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive(); }));
         v.addView(Ui.spacer(this, 40));
 
         LinearLayout card = Ui.card(this);
@@ -1338,33 +4217,50 @@ public class MainActivity extends Activity {
         card.addView(Ui.spacer(this, 14));
         card.addView(Ui.text(this, senderName, 18, Theme.TEXT, Theme.display()));
         card.addView(Ui.spacer(this, 6));
-        card.addView(Ui.mono(this, host + " : " + code, 12, Theme.TEXT_MUTE));
+        card.addView(Ui.mono(this, code == null || code.isEmpty() ? host : host + " : " + code, 12, Theme.TEXT_MUTE));
         v.addView(card);
 
         v.addView(Ui.spacer(this, 24));
-        phaseText = Ui.text(this, "读取分享清单…", 13, Theme.TEXT_DIM, Theme.body());
+        phaseText = Ui.text(this, "等待发送端批准…", 13, Theme.TEXT_DIM, Theme.body());
         phaseText.setGravity(Gravity.CENTER);
         v.addView(phaseText);
 
         v.addView(Ui.spacer(this, 26));
         TextView cancel = Ui.ghost(this, "取消");
-        cancel.setOnClickListener(x -> { if (pull != null) pull.cancel(); showReceive(); });
+        cancel.setOnClickListener(x -> { if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive(); });
         v.addView(cancel);
 
         swap(v);
     }
 
+    /**
+     * One-tap receive-privilege switch from the bundle confirm card (e.g.
+     * internal data present but current level cannot place it). Persists
+     * like the receive screen selector, re-arms the default-on install+
+     * place toggle, and re-renders the confirm card.
+     */
+    private void switchRecvModeFromConfirm(PrivilegeMode mode) {
+        recvMode = mode;
+        prefs.edit().putString("recv_privilege", mode.prefValue).apply();
+        pullBundleRestore.set(true);
+        showConfirm();
+    }
+
     private void showConfirm() {
+        screen = "confirm";
         clear();
         final TransferEngine.Pull p = pull;
         if (p == null) { showReceive(); return; }
         LinearLayout v = Ui.column(this);
-        v.addView(header("接收 · 确认", () -> { p.reject(); showReceive(); }));
+        v.addView(header("接收 · 确认", () -> { p.reject(); leaveDirectReceiver(); showReceive(); }));
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.eyebrow(this, "RECEIVE — CONFIRM"));
+        v.addView(Ui.spacer(this, 10));
 
         v.addView(Ui.text(this, p.senderName, 24, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 6));
-        v.addView(Ui.mono(this, "想要发送 " + p.items.size() + " 个文件 · " + Fmt.bytes(p.total()),
+        v.addView(Ui.mono(this, "想要发送 " + p.items.size() + " 个文件 · " + Fmt.bytes(p.total())
+                        + (p.dirs.isEmpty() ? "" : " · 含 " + p.dirs.size() + " 个空目录"),
                 13, Theme.TEXT_DIM));
         v.addView(Ui.spacer(this, 20));
 
@@ -1374,7 +4270,7 @@ public class MainActivity extends Activity {
             TransferEngine.Item it = p.items.get(i);
             LinearLayout r = Ui.row(this);
             r.setPadding(0, Theme.dp(this, 6), 0, Theme.dp(this, 6));
-            TextView n = Ui.text(this, it.name(), 13, Theme.TEXT, Theme.body());
+            TextView n = Ui.text(this, Fmt.unescape(it.rel), 13, Theme.TEXT, Theme.body());
             n.setMaxLines(1);
             n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             r.addView(n, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1388,22 +4284,207 @@ public class MainActivity extends Activity {
         }
         v.addView(list);
 
+        // App-bundle detection: ShareBridgeApp/<pkg>/meta.json in the manifest.
+        List<String> rels = new ArrayList<>();
+        for (TransferEngine.Item it : p.items) rels.add(Fmt.unescape(it.rel));
+        pullBundlePkgs = AppBundle.bundlePackagesFromRels(rels);
+        final boolean isBundle = !pullBundlePkgs.isEmpty();
+        if (isBundle) {
+            // Which data directories the bundles actually carry (empty-dir
+            // entries included), so placement limits can be flagged here,
+            // before receiving - not after the transfer.
+            List<String> dirRels = new ArrayList<>(rels);
+            for (String d : p.dirs) dirRels.add(Fmt.unescape(d));
+            boolean bundleHasInternal = false;
+            boolean bundleHasExternal = false;
+            for (java.util.Set<String> dirs
+                    : AppBundle.bundleDirsFromRels(dirRels).values()) {
+                for (String d : dirs) {
+                    if (PrivilegeMode.isInternalBundleDir(d)) bundleHasInternal = true;
+                    else bundleHasExternal = true;
+                }
+            }
+            final boolean hasInternal = bundleHasInternal;
+            final boolean hasExternal = bundleHasExternal;
+            final boolean allFiles = Storage.hasAllFilesAccess(this);
+
+            v.addView(Ui.spacer(this, 16));
+            LinearLayout bundle = Ui.card(this);
+            bundle.addView(Ui.text(this, "应用全数据传输", 16, Theme.AMBER, Theme.display()));
+            bundle.addView(Ui.spacer(this, 8));
+            for (String pkg : pullBundlePkgs) {
+                bundle.addView(Ui.mono(this, pkg, 12, Theme.TEXT_DIM));
+                bundle.addView(Ui.spacer(this, 2));
+            }
+            bundle.addView(Ui.spacer(this, 6));
+            int recvLevel = levelFor(recvMode);
+            String scopeText;
+            String toggleLabel;
+            if (recvLevel >= 2) {
+                scopeText = "接收权限 " + (recvMode == PrivilegeMode.ADB
+                        ? "ADB · 外置 Shizuku（uid=0，Root 级）" : "Root")
+                        + "：逐个应用先静默安装 APK，装好立即把全部数据目录放到"
+                        + "对应位置（obb、Android/data、/data/user/0 等），会覆盖"
+                        + "本机同名应用现有数据；覆盖前备份到 "
+                        + "/storage/emulated/0/ShareBridgeBackup/。";
+                toggleLabel = recvMode == PrivilegeMode.ADB
+                        ? "安装后直接放置全部数据（Shizuku Root）"
+                        : "安装后直接放置全部数据（Root）";
+            } else if (recvLevel == 1) {
+                scopeText = "接收权限 ADB：逐个应用先静默安装 APK，装好立即把 "
+                        + "obb / Android/data / media 放到对应位置（覆盖前尽力备份）；"
+                        + "内部数据（/data/user/0）放不了，保留在暂存目录并报告路径。";
+                toggleLabel = "安装后直接放置外部数据（ADB）";
+            } else if (allFiles) {
+                scopeText = "接收权限普通：逐个应用用系统安装器确认安装，装好立即把 "
+                        + "obb / Android/data / media 直接放到对应位置（已授予"
+                        + "「所有文件访问」，覆盖前尽力备份）；内部数据"
+                        + "（/data/user/0）普通权限放不了，需 Root 或 Shizuku uid0。";
+                toggleLabel = "安装后直接放置外部数据（普通）";
+            } else {
+                scopeText = "接收权限普通：用系统安装器确认安装 APK；未授予"
+                        + "「所有文件访问」，外部数据目录（obb / Android/data / "
+                        + "media）也无法直接放置，只能保存数据包。授予后即可"
+                        + "安装完直接放好；内部数据需 Root 或 Shizuku uid0。";
+                toggleLabel = "用系统安装器安装（数据只保存）";
+            }
+            bundle.addView(Ui.text(this, scopeText, 12, Theme.AMBER, Theme.body()));
+            bundle.addView(Ui.spacer(this, 12));
+
+            // Permission shortfall, flagged up front with a one-tap way out.
+            boolean internalBlocked = hasInternal && recvLevel < 2;
+            boolean externalBlocked = hasExternal && recvLevel == 0 && !allFiles;
+            if (internalBlocked || externalBlocked) {
+                String warn;
+                if (internalBlocked && externalBlocked) {
+                    warn = "注意：这批应用含内部数据和外部数据目录，当前权限"
+                            + "都放不了。切到 Root 接收（或 ADB · 外置 Shizuku "
+                            + "以 Root 运行 uid0）才能安装完直接全部放好；只授权"
+                            + "「所有文件访问」也只能放外部目录。";
+                } else if (internalBlocked) {
+                    warn = "注意：这批应用含内部数据（/data/user/0），当前权限"
+                            + "放不了，传完只会保留在暂存目录。切到 Root 接收"
+                            + "（或 ADB · 外置 Shizuku 以 Root 运行 uid0）才能"
+                            + "安装完直接把内部数据放好。";
+                } else {
+                    warn = "注意：这批应用含外部数据目录，未授予「所有文件访问」"
+                            + "时普通权限放不了。授权后即可安装完直接放好，"
+                            + "或切到 ADB / Root 接收。";
+                }
+                bundle.addView(Ui.text(this, warn, 12, Theme.RED, Theme.body()));
+                bundle.addView(Ui.spacer(this, 10));
+                LinearLayout switchRow = Ui.row(this);
+                if (recvMode != PrivilegeMode.ROOT) {
+                    TextView toRoot = Ui.ghost(this, "切到 Root 接收");
+                    toRoot.setOnClickListener(x ->
+                            switchRecvModeFromConfirm(PrivilegeMode.ROOT));
+                    switchRow.addView(toRoot, new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    switchRow.addView(Ui.hspacer(this, 10));
+                }
+                if (recvMode != PrivilegeMode.ADB) {
+                    TextView toAdb = Ui.ghost(this, "切到 ADB 接收");
+                    toAdb.setOnClickListener(x ->
+                            switchRecvModeFromConfirm(PrivilegeMode.ADB));
+                    switchRow.addView(toAdb, new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                }
+                bundle.addView(switchRow);
+                if (externalBlocked && Build.VERSION.SDK_INT >= 30) {
+                    bundle.addView(Ui.spacer(this, 8));
+                    TextView grant = Ui.ghost(this,
+                            "授予「所有文件访问」（授权后可直接放置外部目录）");
+                    grant.setOnClickListener(x -> openAllFilesAccessSettings());
+                    bundle.addView(grant);
+                }
+                bundle.addView(Ui.spacer(this, 12));
+            }
+
+            boolean privReady = recvMode == PrivilegeMode.NORMAL
+                    || (recvMode == PrivilegeMode.ROOT && RootShell.isGranted())
+                    || (recvMode == PrivilegeMode.ADB && adbSource == AdbSource.BUILTIN
+                            && adbManager().status() == AdbShellManager.Status.CONNECTED)
+                    || (recvMode == PrivilegeMode.ADB && adbSource == AdbSource.SHIZUKU
+                            && shizukuManager().status()
+                                    == ShizukuShellManager.Status.GRANTED);
+            if (privReady) {
+                bundle.addView(compactToggle(toggleLabel, pullBundleRestore, null));
+                bundle.addView(Ui.spacer(this, 6));
+                bundle.addView(Ui.text(this,
+                        "默认开启：安装完直接把数据目录放到对应位置。"
+                                + "关掉则只把数据包文件保存到下方位置，不安装、不放置。",
+                        11, Theme.TEXT_MUTE, Theme.body()));
+                if (recvMode == PrivilegeMode.ADB && internalBlocked) {
+                    // Let the user switch the ADB source to Shizuku (uid0)
+                    // without leaving the confirm screen.
+                    bundle.addView(Ui.spacer(this, 8));
+                    addAdbActions(bundle);
+                }
+            } else if (recvMode == PrivilegeMode.ROOT) {
+                // Toggle stays armed (default on); accepting before granting
+                // still falls back to save-only in the accept handler.
+                bundle.addView(Ui.text(this,
+                        "Root 未授权：现在接收将只保存数据包文件。先请求授权，"
+                                + "授权后默认开启「安装后直接放置全部数据」。",
+                        12, Theme.TEXT_DIM, Theme.body()));
+                bundle.addView(Ui.spacer(this, 10));
+                TextView auth = Ui.ghost(this, "请求 Root 授权");
+                auth.setOnClickListener(x -> {
+                    toast("正在请求 Root 授权…");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            RootShell.probe(true);
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (pull != null && pull.manifestReady()) {
+                                        if (RootShell.isGranted()) {
+                                            pullBundleRestore.set(true);
+                                        }
+                                        showConfirm();
+                                    }
+                                }
+                            });
+                        }
+                    }, "bundle-auth").start();
+                });
+                bundle.addView(auth);
+            } else {
+                // ADB not connected: offer pair/connect; restore attempt will
+                // also auto-connect, so keep the toggle available.
+                bundle.addView(compactToggle(toggleLabel, pullBundleRestore, null));
+                bundle.addView(Ui.spacer(this, 8));
+                addAdbActions(bundle);
+            }
+            v.addView(bundle);
+        }
+
         v.addView(Ui.spacer(this, 16));
         LinearLayout where = Ui.card(this);
         where.addView(Ui.label(this, "将保存到"));
         where.addView(Ui.spacer(this, 8));
-        final TextView whereText = Ui.mono(this, displaySavePath(p), 11, Theme.TEXT_DIM);
+        final boolean rootRecv = pullRootTarget != null && !isBundle;
+        final TextView whereText = Ui.mono(this,
+                isBundle ? "安装恢复时先落应用暂存区；关闭上方开关则保存到 " + displaySavePath(p)
+                        : rootRecv ? "Root 接收 → " + pullRootTarget : displaySavePath(p),
+                11, rootRecv ? Theme.AMBER : Theme.TEXT_DIM);
         whereText.setTextIsSelectable(true);
         where.addView(whereText);
+        if (rootRecv) {
+            where.addView(Ui.spacer(this, 8));
+            where.addView(Ui.text(this,
+                    "警告：已开启 Root 接收。文件先落应用暂存区，传输成功后用 su 安装到上面的目录（本机预设，对端不能更改）。",
+                    11, Theme.AMBER, Theme.body()));
+        }
         where.addView(Ui.spacer(this, 10));
         TextView change = Ui.ghost(this, perTransferDir == null ? "本次更改保存位置" : "已选本次目录 · 点击更改");
+        if (rootRecv) change.setVisibility(View.GONE);
         change.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
                 pickFolder(REQ_SAVE_ONCE);
             }
         });
         where.addView(change);
-        if (!Storage.hasAllFilesAccess(this)) {
+        if (!rootRecv && !isBundle && !Storage.hasAllFilesAccess(this)) {
             where.addView(Ui.spacer(this, 8));
             where.addView(Ui.text(this,
                     "未授予「所有文件访问」，文件先存到应用目录，完成后自动导出到 Download/ShareBridge。",
@@ -1416,6 +4497,27 @@ public class MainActivity extends Activity {
         ok.setOnClickListener(x -> {
             ok.setEnabled(false);
             ok.setAlpha(0.6f);
+            if (isBundle && pullBundleRestore.get()
+                    && (recvMode != PrivilegeMode.ROOT || RootShell.isGranted())) {
+                // Bundle restore: land in app staging, install + restore after.
+                // Takes precedence over the preset Root-receive directory.
+                File ext = getExternalFilesDir(null);
+                pullStageDir = new File(
+                        new File(ext == null ? getFilesDir() : ext, "root-recv"),
+                        System.currentTimeMillis() + "-" + System.nanoTime());
+                pullStageDir.mkdirs();
+                p.saveDir = pullStageDir;
+                pullRootTarget = null;
+                pullBundleRestoreActive = true;
+            } else if (isBundle) {
+                // Save-only: normal destination, no Root-receive install either.
+                pullBundleRestoreActive = false;
+                if (pullRootTarget != null) {
+                    pullRootTarget = null;
+                    pullStageDir = null;
+                    p.saveDir = resolveReceiveDir(perTransferDir);
+                }
+            }
             p.accept();
             showTransfer(true);
         });
@@ -1423,7 +4525,7 @@ public class MainActivity extends Activity {
         v.addView(ok);
         v.addView(Ui.spacer(this, 10));
         TextView no = Ui.ghost(this, "拒绝");
-        no.setOnClickListener(x -> { p.reject(); showReceive(); });
+        no.setOnClickListener(x -> { p.reject(); leaveDirectReceiver(); showReceive(); });
         v.addView(no);
 
         swap(v);
@@ -1436,37 +4538,55 @@ public class MainActivity extends Activity {
         LinearLayout v = Ui.column(this);
         v.addView(header(receiving ? "接收中" : "发送中", () -> {
             if (receiving && pull != null) pull.cancel();
-            if (!receiving && share != null) share.cancel();
+            if (!receiving && share != null) { share.cancel(); closeSendShell(); }
+            stopDirectSenderAsync();
+            leaveDirectReceiver();
             showHome();
         }));
         v.addView(Ui.spacer(this, 16));
 
+        LinearLayout sheet = Ui.darkCard(this);
         dial = new DialView(this);
         dial.setLayoutParams(Ui.lpMatch(Theme.dp(this, 260)));
         dial.setState(0f, "0%", receiving ? "接收" : "发送");
-        v.addView(dial);
+        sheet.addView(dial);
 
         LinearLayout meta = Ui.row(this);
         meta.setGravity(Gravity.CENTER);
-        speedText = Ui.mono(this, "—", 14, Theme.TEXT);
+        speedText = Ui.mono(this, "—", 14, Theme.NEON);
         meta.addView(speedText);
         meta.addView(Ui.hspacer(this, 14));
-        TextView sep = Ui.text(this, "·", 14, Theme.TEXT_MUTE, Theme.body());
+        TextView sep = Ui.text(this, "·", 14, Theme.DARK_DIM, Theme.body());
         meta.addView(sep);
         meta.addView(Ui.hspacer(this, 14));
-        etaText = Ui.mono(this, "—", 14, Theme.TEXT_DIM);
+        etaText = Ui.mono(this, "—", 14, Theme.DARK_DIM);
         meta.addView(etaText);
-        v.addView(meta);
+        sheet.addView(meta);
 
-        v.addView(Ui.spacer(this, 18));
+        String linkLabel = null;
+        if (!receiving && directSession != null) {
+            linkLabel = directSession.linkLabel();
+        } else if (receiving && directBound && directJoinedSsid != null) {
+            linkLabel = "Direct · 已连接热点 " + directJoinedSsid;
+        }
+        if (linkLabel != null) {
+            sheet.addView(Ui.spacer(this, 8));
+            TextView link = Ui.mono(this, linkLabel, 11, Theme.DARK_DIM);
+            link.setGravity(Gravity.CENTER);
+            sheet.addView(link);
+        }
+
+        sheet.addView(Ui.spacer(this, 18));
         segBar = new SegmentBar(this);
+        segBar.setOnDark(true);
         segBar.setLayoutParams(Ui.lpMatch(Theme.dp(this, 8)));
-        v.addView(segBar);
+        sheet.addView(segBar);
 
-        v.addView(Ui.spacer(this, 18));
-        phaseText = Ui.text(this, "准备中…", 12, Theme.TEXT_MUTE, Theme.mono());
+        sheet.addView(Ui.spacer(this, 14));
+        phaseText = Ui.text(this, "准备中…", 12, Theme.DARK_DIM, Theme.mono());
         phaseText.setGravity(Gravity.CENTER);
-        v.addView(phaseText);
+        sheet.addView(phaseText);
+        v.addView(sheet);
 
         // --- live file panel: what is moving right now and how far ---
         v.addView(Ui.spacer(this, 20));
@@ -1495,7 +4615,7 @@ public class MainActivity extends Activity {
         byteNowText = Ui.mono(this, "0 B / 0 B", 12, Theme.TEXT_DIM);
         byteRow.addView(byteNowText);
         byteRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        filePctText = Ui.mono(this, "0%", 13, Theme.ACCENT);
+        filePctText = Ui.mono(this, "0%", 13, Theme.ACCENT_DEEP);
         byteRow.addView(filePctText);
         live.addView(byteRow);
 
@@ -1528,7 +4648,9 @@ public class MainActivity extends Activity {
         TextView cancel = Ui.ghost(this, receiving ? "取消接收" : "取消发送");
         cancel.setOnClickListener(x -> {
             if (receiving && pull != null) pull.cancel();
-            if (!receiving && share != null) share.cancel();
+            if (!receiving && share != null) { share.cancel(); closeSendShell(); }
+            stopDirectSenderAsync();
+            leaveDirectReceiver();
             showHome();
         });
         v.addView(cancel);
@@ -1613,6 +4735,8 @@ public class MainActivity extends Activity {
 
     private void showResult(boolean ok, String msg, boolean receiving) {
         stopTicker();
+        stopDirectSenderAsync();
+        leaveDirectReceiver();
         clear();
         LinearLayout v = Ui.column(this);
         v.addView(header(ok ? "完成" : "已结束", this::showHome));
@@ -1634,12 +4758,13 @@ public class MainActivity extends Activity {
         d.setLineSpacing(Theme.dp(this, 4), 1f);
         v.addView(d);
 
-        if (ok && receiving) {
+        if (ok && receiving && pullBundlePkgs.isEmpty()) {
             v.addView(Ui.spacer(this, 18));
             LinearLayout where = Ui.card(this);
             where.addView(Ui.label(this, "保存目录"));
             where.addView(Ui.spacer(this, 8));
-            final String dir = pull == null ? saveRoot : pull.saveDir.getAbsolutePath();
+            final String dir = pull == null ? saveRoot
+                    : (pullRootTarget != null ? pullRootTarget : pull.saveDir.getAbsolutePath());
             where.addView(Ui.mono(this, dir, 11, Theme.TEXT_DIM));
             where.addView(Ui.spacer(this, 12));
             TextView open = Ui.ghost(this, "打开目录");
@@ -1674,10 +4799,15 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Copies received files into the shared Downloads collection (API 29+). */
+    /**
+     * Copies received files into the shared Downloads collection (API 29+),
+     * recursing so folder structure survives in RELATIVE_PATH. Root receives
+     * never come through here (they install via su instead).
+     */
     private void exportReceived() {
         TransferEngine.Pull p = pull;
         if (p == null || Build.VERSION.SDK_INT < 29) return;
+        if (pullRootTarget != null || pullBundleRestoreActive) return;
         final File root = p.saveDir;
         final File logical = lastLogicalSaveDir;
         new Thread(new Runnable() {
@@ -1693,32 +4823,49 @@ public class MainActivity extends Activity {
                         int idx = lp.indexOf("/Download/");
                         rel = "Download/" + lp.substring(idx + "/Download/".length());
                     }
-                    File[] files = root.listFiles();
-                    if (files == null) return;
-                    for (File f : files) {
-                        if (!f.isFile() || f.getName().endsWith(".part")) continue;
-                        ContentValues cv = new ContentValues();
-                        cv.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
-                        cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
-                        cv.put(MediaStore.Downloads.RELATIVE_PATH, rel);
-                        cv.put(MediaStore.Downloads.IS_PENDING, 1);
-                        Uri out = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                        if (out == null) continue;
-                        OutputStream os = getContentResolver().openOutputStream(out);
-                        InputStream is = new FileInputStream(f);
-                        byte[] buf = new byte[128 * 1024];
-                        int n;
-                        while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
-                        is.close();
-                        if (os != null) os.close();
-                        cv.clear();
-                        cv.put(MediaStore.Downloads.IS_PENDING, 0);
-                        getContentResolver().update(out, cv, null, null);
-                    }
+                    exportTree(root, root, rel);
                 } catch (Exception ignored) {
                 }
             }
         }, "export").start();
+    }
+
+    private void exportTree(File root, File dir, String relBase) throws Exception {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isDirectory()) {
+                exportTree(root, f, relBase);
+                continue;
+            }
+            if (!f.isFile() || f.getName().endsWith(".part")) continue;
+            // Preserve the sub-directory structure under the export root.
+            String parentRel = "";
+            File parent = f.getParentFile();
+            if (parent != null && !parent.equals(root)) {
+                String rp = root.getAbsolutePath();
+                String pp = parent.getAbsolutePath();
+                if (pp.startsWith(rp + "/")) parentRel = pp.substring(rp.length() + 1);
+            }
+            String relPath = parentRel.isEmpty() ? relBase : relBase + "/" + parentRel;
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
+            cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+            cv.put(MediaStore.Downloads.RELATIVE_PATH, relPath);
+            cv.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri out = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (out == null) continue;
+            OutputStream os = getContentResolver().openOutputStream(out);
+            InputStream is = new FileInputStream(f);
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+            is.close();
+            if (os != null) os.close();
+            cv.clear();
+            cv.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(out, cv, null, null);
+        }
     }
 
     // -------------------------------------------------------------- discovery
@@ -1765,10 +4912,26 @@ public class MainActivity extends Activity {
             Discovered d = new Discovered(p[1], Fmt.unescape(p[3]), Integer.parseInt(p[2]), host,
                     Integer.parseInt(p[4]));
             boolean changed;
-            Discovered old = discovered.get(d.code);
+            Discovered old = discovered.get(d.session);
             changed = old == null || old.name.equals(d.name) == false || old.count != d.count;
-            discovered.put(d.code, d);
-            if (changed) {
+            discovered.put(d.session, d);
+            if (directBound && recvTransport.isDirect() && pull == null
+                    && !d.session.equals(directAutoSession)) {
+                // Joined the sender hotspot and heard its beacon: connect
+                // straight away (sender approval still gates the manifest).
+                directAutoSession = d.session;
+                final Discovered found = d;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (directBound && pull == null) {
+                            toast("已发现发送端 " + found.name + "，正在连接…");
+                            connect(found.host, found.port, "", found.name);
+                        }
+                    }
+                });
+                return;
+            }
+            if (changed && !recvTransport.isDirect()) {
                 ui.post(new Runnable() {
                     @Override public void run() {
                         // refresh only when the receive screen is visible
@@ -1824,11 +4987,11 @@ public class MainActivity extends Activity {
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
             c.drawColor(Theme.BG);
-            paint.setShader(new RadialGradient(w * 0.15f, h * 0.06f, h * 0.55f,
-                    0x1F3D6FB0, 0x00000000, Shader.TileMode.CLAMP));
+            paint.setShader(new RadialGradient(w * 0.12f, h * 0.04f, h * 0.55f,
+                    0x26F0D9C8, 0x00000000, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, paint);
-            paint.setShader(new RadialGradient(w * 0.95f, h * 0.42f, h * 0.45f,
-                    0x1425C08A, 0x00000000, Shader.TileMode.CLAMP));
+            paint.setShader(new RadialGradient(w * 0.98f, h * 0.40f, h * 0.45f,
+                    0x1CDCD2EC, 0x00000000, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, paint);
             paint.setShader(null);
         }

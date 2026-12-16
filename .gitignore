@@ -31,3 +31,5 @@ references/
 __pycache__/
 target/
 dist/
+# Vendored libraries required by the offline build
+!libs/*.jar

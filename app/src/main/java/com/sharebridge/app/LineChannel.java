@@ -38,7 +38,7 @@ import java.nio.charset.StandardCharsets;
  * before reading from the channel, so control and data can share a connection.
  */
 public final class LineChannel implements Closeable {
-    public static final int HANDSHAKE = 22; // bytes of "sharebridge/channel/v1|"
+    public static final int HANDSHAKE = 22; // bytes of "sharebridge/channel/v2|"
 
     private final SocketChannel channel;
     private final ByteBuffer in = ByteBuffer.allocate(128 * 1024);

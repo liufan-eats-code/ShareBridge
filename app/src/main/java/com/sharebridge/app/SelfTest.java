@@ -142,6 +142,7 @@ public final class SelfTest {
             done.countDown();
             return;
         }
+        share.setAutoApprove(true); // loopback self-test has no UI to approve
         final TransferEngine.Share sh = share;
         Thread st = new Thread(sh, "selftest-share");
         st.setDaemon(true);
@@ -285,15 +286,19 @@ public final class SelfTest {
             return null;
         }
         @Override public InputStream openStream() {
+            return openStreamRange(0, size);
+        }
+        @Override public InputStream openStreamRange(final long offset, final long len) {
             return new InputStream() {
-                private long pos = 0;
+                private long pos = offset;
+                private final long end = Math.min(size, offset + len);
                 @Override public int read() {
-                    if (pos >= size) return -1;
+                    if (pos >= end) return -1;
                     return byteAt(pos++) & 0xFF;
                 }
-                @Override public int read(byte[] b, int off, int len) {
-                    if (pos >= size) return -1;
-                    int n = (int) Math.min(len, size - pos);
+                @Override public int read(byte[] b, int off, int length) {
+                    if (pos >= end) return -1;
+                    int n = (int) Math.min(length, end - pos);
                     for (int i = 0; i < n; i++) b[off + i] = byteAt(pos + i);
                     pos += n;
                     return n;
@@ -339,6 +344,7 @@ public final class SelfTest {
             done.countDown();
             return;
         }
+        sh.setAutoApprove(true); // loopback self-test has no UI to approve
         Thread st = new Thread(sh, "selftest-share");
         st.setDaemon(true);
         st.start();

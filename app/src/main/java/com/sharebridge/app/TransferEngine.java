@@ -33,8 +33,11 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,13 +53,17 @@ import java.util.concurrent.atomic.AtomicLong;
  * java.net.Socket returns null from getChannel(), which silently breaks
  * sendfile, so both listener and dialer here are NIO channels in blocking mode.
  *
- * Our own wire format is documented in references/protocol-sharebridge.md.
+ * Our own wire format (protocol v2) is documented in docs/protocol.md.
+ * v2 security model: the UDP beacon carries no pairing code; the sender must
+ * explicitly approve the connecting device before the manifest is sent, and
+ * range GETs need the per-session 128-bit token from the approved peer IP.
+ * Transport is still plaintext TCP (see README limits).
  */
 public final class TransferEngine {
 
     public static final int PORT = 47777;
-    public static final String MAGIC = "sharebridge/channel/v1|";
-    public static final String BEACON = "SHAREBRIDGE/1";
+    public static final String MAGIC = "sharebridge/channel/v2|";
+    public static final String BEACON = "SHAREBRIDGE/2";
     /** Default range-connection count per file when the user leaves it on auto. */
     public static final int WORKERS = 6;
     /** Upper bound to keep fd use and hotspot contention sane. */
@@ -86,16 +93,23 @@ public final class TransferEngine {
         public final int index;
         public final String rel;
         public final long size;
+        /** Source last-modified millis, 0 when unknown. */
+        public final long mtime;
         public volatile String sha256;
         public final AtomicLong done = new AtomicLong();
         public volatile boolean verified;
         public volatile String error;
 
         public Item(int index, String rel, long size, String sha256) {
+            this(index, rel, size, sha256, 0);
+        }
+
+        public Item(int index, String rel, long size, String sha256, long mtime) {
             this.index = index;
             this.rel = rel;
             this.size = size;
             this.sha256 = sha256;
+            this.mtime = mtime;
         }
 
         public String name() {
@@ -180,6 +194,21 @@ public final class TransferEngine {
         private final Object chanLock = new Object();
         /** Opens once manifest hashes are computed (or skipped). */
         private final CountDownLatch hashesReady = new CountDownLatch(1);
+        /** 128-bit per-session token handed only to the approved peer. */
+        private final String token = Fmt.randomHex(16);
+        /** Non-secret session id for the UDP beacon (replaces the pairing code). */
+        private final String sessionId = Fmt.randomHex(8);
+        /** Empty directories to recreate on the receiver (unescaped rel paths). */
+        public final List<String> dirs = new ArrayList<>();
+        private volatile boolean autoApprove = false;
+        // Approval state, guarded by approvalLock.
+        private final Object approvalLock = new Object();
+        private CountDownLatch pendingLatch;
+        private boolean pendingDecision;
+        private boolean peerApproved;
+        private String approvedIp;
+        private int wrongCodeCount;
+        private boolean codeLocked;
 
         public Share(List<Source> src, String deviceName, String code, int port, Listener l) {
             this.deviceName = deviceName;
@@ -187,15 +216,62 @@ public final class TransferEngine {
             this.port = port;
             this.listener = l;
             int i = 0;
+            Set<String> usedRel = new HashSet<>();
             for (Source s : src) {
                 sources.add(s);
-                items.add(new Item(i++, Fmt.escape(s.name()), s.size(), null));
+                String rel = dedupRel(s.relPath(), usedRel);
+                items.add(new Item(i++, Fmt.escape(rel), s.size(), null, s.lastModified()));
             }
             channels = new FileChannel[src.size()];
         }
 
+        /** Renames {@code a/b.txt} to {@code a/b (2).txt} on collision. */
+        private static String dedupRel(String rel, Set<String> used) {
+            String clean = rel == null || rel.isEmpty() ? "unnamed" : rel;
+            if (used.add(clean)) return clean;
+            int slash = clean.lastIndexOf('/');
+            String dir = slash < 0 ? "" : clean.substring(0, slash + 1);
+            String base = slash < 0 ? clean : clean.substring(slash + 1);
+            int dot = base.lastIndexOf('.');
+            String stem = dot > 0 ? base.substring(0, dot) : base;
+            String ext = dot > 0 ? base.substring(dot) : "";
+            for (int n = 2; ; n++) {
+                String cand = dir + stem + " (" + n + ")" + ext;
+                if (used.add(cand)) return cand;
+            }
+        }
+
+        /** Empty directories (unescaped rel paths) sent ahead of the manifest. */
+        public void setDirs(List<String> emptyDirs) {
+            dirs.clear();
+            if (emptyDirs != null) {
+                Set<String> seen = new HashSet<>();
+                for (String d : emptyDirs) {
+                    if (d != null && !d.isEmpty() && seen.add(d)) dirs.add(d);
+                }
+            }
+        }
+
+        /** Self-test / host-test only: approve the first peer without UI. */
+        public void setAutoApprove(boolean v) { autoApprove = v; }
+
+        /** UI callback for the pending "peer-request" state. */
+        public void approvePeer() { decidePeer(true); }
+        public void rejectPeer() { decidePeer(false); }
+
+        private void decidePeer(boolean ok) {
+            CountDownLatch latch;
+            synchronized (approvalLock) {
+                if (pendingLatch == null) return;
+                pendingDecision = ok;
+                latch = pendingLatch;
+            }
+            latch.countDown();
+        }
+
         public Stats stats() { return stats; }
         public String code() { return code; }
+        public String sessionId() { return sessionId; }
         public boolean isAccepted() { return accepted; }
         /** True once the TCP listener is bound and can accept peers. */
         public boolean isListening() { return server != null && server.isOpen(); }
@@ -208,6 +284,7 @@ public final class TransferEngine {
         public void cancel() {
             cancelled.set(true);
             serving = false;
+            decidePeer(false);
             closeQuietly(server);
             synchronized (open) {
                 for (SocketChannel s : open) closeQuietly(s);
@@ -287,6 +364,11 @@ public final class TransferEngine {
                 }, "beacon");
                 beacon.setDaemon(true);
                 beacon.start();
+                Thread probe = new Thread(new Runnable() {
+                    @Override public void run() { probeLoop(); }
+                }, "beacon-probe");
+                probe.setDaemon(true);
+                probe.start();
                 while (serving && !cancelled.get()) {
                     SocketChannel s;
                     try {
@@ -306,26 +388,73 @@ public final class TransferEngine {
             }
         }
 
+        /** Public beacon payload; carries no pairing code or token. */
+        private byte[] beaconBytes() {
+            return (BEACON + "|" + sessionId + "|" + port + "|"
+                    + Fmt.escape(deviceName) + "|" + items.size())
+                    .getBytes(StandardCharsets.UTF_8);
+        }
+
+        /**
+         * Answers unicast discovery probes with the beacon payload.
+         * Broadcast is unreliable on some P2P/hotspot subnets (group
+         * owner may not forward it), so a receiver that knows the
+         * gateway/group-owner IP probes it directly. The reply is the
+         * same public beacon; approval/token rules are unchanged.
+         */
+        private void probeLoop() {
+            java.net.DatagramSocket ds = null;
+            try {
+                ds = new java.net.DatagramSocket(null);
+                ds.setReuseAddress(true);
+                ds.bind(new InetSocketAddress(PORT));
+                ds.setSoTimeout(1000);
+                byte[] buf = new byte[256];
+                while (serving && !cancelled.get()) {
+                    java.net.DatagramPacket pkt =
+                            new java.net.DatagramPacket(buf, buf.length);
+                    try {
+                        ds.receive(pkt);
+                    } catch (java.net.SocketTimeoutException e) {
+                        continue;
+                    }
+                    if (!DirectConfig.isProbe(pkt.getData(), pkt.getLength())) {
+                        continue;
+                    }
+                    byte[] msg = beaconBytes();
+                    try {
+                        ds.send(new java.net.DatagramPacket(msg, msg.length,
+                                pkt.getAddress(), pkt.getPort()));
+                    } catch (IOException ignored) { }
+                }
+            } catch (Exception ignored) {
+                // Probe answering is best-effort; broadcast still runs.
+            } finally {
+                if (ds != null) ds.close();
+            }
+        }
+
         private void broadcastLoop() {
             java.net.DatagramSocket ds = null;
             try {
                 ds = new java.net.DatagramSocket();
                 ds.setBroadcast(true);
-                String ip = Fmt.localIpv4();
-                InetAddress bc = ip == null ? null : Fmt.subnetBroadcast(ip);
-                if (bc == null) return;
-                byte[] msg = (BEACON + "|" + code + "|" + port + "|" + Fmt.escape(deviceName) + "|" + items.size())
-                        .getBytes(StandardCharsets.UTF_8);
-                java.net.DatagramPacket pkt = new java.net.DatagramPacket(msg, msg.length, bc, PORT);
+                // No pairing code in the beacon: anyone on the LAN can hear it.
+                byte[] msg = beaconBytes();
                 while (serving && !cancelled.get()) {
-                    try { ds.send(pkt); } catch (IOException ignored) { }
+                    // Recompute targets every round: in Direct mode the
+                    // hotspot interface (and its subnet) appears after the
+                    // share starts, and the old LAN interface may vanish.
+                    for (InetAddress bc : Fmt.allBroadcasts()) {
+                        try {
+                            ds.send(new java.net.DatagramPacket(msg, msg.length, bc, PORT));
+                        } catch (IOException ignored) { }
+                    }
                     Thread.sleep(1000);
                 }
             } catch (Exception ignored) {
             } finally {
                 if (ds != null) ds.close();
-                String ip = Fmt.localIpv4();
-                if (ip != null) listener.onState("waiting", "已就绪 · " + ip + ":" + port);
             }
         }
 
@@ -341,6 +470,7 @@ public final class TransferEngine {
                 LineChannel ch = null;
                 try {
                     socket.socket().setTcpNoDelay(true);
+                    socket.socket().setSoTimeout(30000);
                     ch = new LineChannel(socket);
                     String head = ch.readRequired();
                     if (head.startsWith("HELLO ")) {
@@ -357,17 +487,95 @@ public final class TransferEngine {
                 }
             }
 
-            private void control(LineChannel ch, String nonce) throws IOException {
-                ch.sendRaw(MAGIC + "sender|" + code + "|" + Fmt.escape(deviceName) + "|" + nonce + "\n");
+            private String peerIp() {
+                try {
+                    SocketAddress a = socket.socket().getRemoteSocketAddress();
+                    if (a instanceof InetSocketAddress) {
+                        InetAddress ia = ((InetSocketAddress) a).getAddress();
+                        if (ia != null) return ia.getHostAddress();
+                    }
+                } catch (Exception ignored) { }
+                return "";
+            }
+
+            /**
+             * HELLO <tag> <escapedDevice> <manualCode|->
+             * The manifest (and token) are only sent after the sender user
+             * approves this device, or auto-approve is on (self-test).
+             */
+            private void control(LineChannel ch, String rest) throws IOException {
+                String[] hp = rest.split(" ");
+                String nonce = hp.length > 0 ? hp[0] : "";
+                String peerName = hp.length > 1 ? Fmt.unescape(hp[1]) : "对端设备";
+                String manual = hp.length > 2 ? hp[2] : "-";
+                String ip = peerIp();
+
+                synchronized (approvalLock) {
+                    if (codeLocked) { ch.send("ERR locked"); return; }
+                    if (peerApproved || pendingLatch != null) { ch.send("ERR busy"); return; }
+                }
+                if (manual != null && !manual.isEmpty() && !"-".equals(manual)
+                        && code != null && !code.isEmpty() && !code.equals(manual)) {
+                    synchronized (approvalLock) {
+                        wrongCodeCount++;
+                        if (wrongCodeCount >= 5) codeLocked = true;
+                    }
+                    ch.send("ERR bad-code");
+                    return;
+                }
+
+                if (autoApprove) {
+                    synchronized (approvalLock) {
+                        peerApproved = true;
+                        approvedIp = ip;
+                    }
+                } else {
+                    CountDownLatch latch = new CountDownLatch(1);
+                    synchronized (approvalLock) {
+                        if (peerApproved || pendingLatch != null) { ch.send("ERR busy"); return; }
+                        pendingLatch = latch;
+                        pendingDecision = false;
+                    }
+                    listener.onState("peer-request", peerName + "|" + ip);
+                    boolean decided;
+                    try {
+                        decided = latch.await(60, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        decided = false;
+                    }
+                    boolean ok;
+                    synchronized (approvalLock) {
+                        ok = decided && pendingDecision && !cancelled.get();
+                        pendingLatch = null;
+                        if (ok) {
+                            peerApproved = true;
+                            approvedIp = ip;
+                        }
+                    }
+                    if (!ok) {
+                        ch.send("ERR rejected");
+                        listener.onState("waiting", "已拒绝 " + peerName + " 的连接请求");
+                        return;
+                    }
+                }
+
+                ch.sendRaw(MAGIC + "sender|" + Fmt.escape(deviceName) + "|" + nonce + "\n");
                 // The manifest must carry final hashes; wait for the background
-                // digester, which for a game-sized file can take a while.
+                // digester, which for a game-sized file can take a while. No
+                // socket read happens here, so SoTimeout cannot fire.
                 try { hashesReady.await(30, TimeUnit.MINUTES); }
                 catch (InterruptedException ignored) { }
+                ch.send("TOKEN " + token);
+                ch.send("DIRS " + dirs.size());
+                for (String d : dirs) ch.send("DIR " + Fmt.escape(d));
                 ch.send("COUNT " + items.size());
                 for (Item it : items) {
-                    ch.send("ITEM " + it.size + " " + (it.sha256 == null ? "-" : it.sha256) + " " + it.rel);
+                    ch.send("ITEM " + it.size + " " + (it.sha256 == null ? "-" : it.sha256)
+                            + " " + it.mtime + " " + it.rel);
                 }
                 ch.send("END");
+                // Receiver consent wait is capped at 120s on its side.
+                socket.socket().setSoTimeout(150000);
                 String reply = ch.readRequired();
                 if (reply.startsWith("ACCEPT")) {
                     accepted = true;
@@ -378,6 +586,8 @@ public final class TransferEngine {
                     serving = false;
                     return;
                 }
+                // DONE lines can be hours apart on huge files; no read timeout now.
+                socket.socket().setSoTimeout(0);
                 String line;
                 int failures = 0;
                 while ((line = ch.read()) != null) {
@@ -427,11 +637,26 @@ public final class TransferEngine {
                     ch.send("ERR bad-range");
                     return;
                 }
-                if (!code.equals(p[3])) { ch.send("ERR bad-token"); return; }
+                boolean approved;
+                String okIp;
+                synchronized (approvalLock) {
+                    approved = peerApproved;
+                    okIp = approvedIp;
+                }
+                if (!approved) { ch.send("ERR not-approved"); return; }
+                if (okIp == null || !okIp.equals(peerIp())) { ch.send("ERR bad-peer"); return; }
+                if (!MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8),
+                        p[3].getBytes(StandardCharsets.UTF_8))) {
+                    ch.send("ERR bad-token");
+                    return;
+                }
                 if (idx < 0 || idx >= sources.size()) { ch.send("ERR bad-index"); return; }
                 Source src = sources.get(idx);
                 long fileLen = src.size();
-                if (start < 0 || start > fileLen) { ch.send("ERR bad-offset"); return; }
+                if (len <= 0 || start < 0 || start > fileLen || start > Long.MAX_VALUE - len) {
+                    ch.send("ERR bad-offset");
+                    return;
+                }
                 long end = Math.min(fileLen, start + len);
                 long want = end - start;
                 ch.send("OK " + want);
@@ -446,16 +671,26 @@ public final class TransferEngine {
                     stats.currentSize = want;
                     long pos = start;
                     if (cached == null) {
-                        // Synthetic source: generate bytes on the fly (no disk, no channel).
-                        byte[] buf = new byte[256 * 1024];
-                        while (pos < end && !cancelled.get()) {
-                            int n = (int) Math.min(buf.length, end - pos);
-                            for (int i = 0; i < n; i++) buf[i] = syntheticByteAt(pos + i);
-                            ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
-                            while (bb.hasRemaining()) sc.write(bb);
-                            pos += n;
-                            stats.copyBytes.addAndGet(n);
-                            stats.add(n);
+                        // Stream source (privileged dd direct-read, in-memory
+                        // bytes, synthetic self-test): no sendfile channel,
+                        // copy through a large buffer instead. Zero staging
+                        // for privileged files - dd feeds the socket directly.
+                        InputStream in = src.openStreamRange(start, want);
+                        try {
+                            byte[] buf = new byte[512 * 1024];
+                            while (pos < end && !cancelled.get()) {
+                                int n = in.read(buf, 0,
+                                        (int) Math.min(buf.length, end - pos));
+                                if (n < 0) break;
+                                if (n == 0) continue;
+                                ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                                while (bb.hasRemaining()) sc.write(bb);
+                                pos += n;
+                                stats.copyBytes.addAndGet(n);
+                                stats.add(n);
+                            }
+                        } finally {
+                            closeQuietly(in);
                         }
                         try { sc.shutdownOutput(); } catch (IOException ignored) { }
                         return;
@@ -506,6 +741,9 @@ public final class TransferEngine {
 
     public static final class Pull implements Runnable {
         public final List<Item> items = new ArrayList<>();
+        /** Empty directories from the manifest (unescaped rel paths). */
+        public final List<String> dirs = new ArrayList<>();
+        private volatile String token;
         public final String host;
         public final int port;
         public final String code;
@@ -574,31 +812,70 @@ public final class TransferEngine {
             try {
                 listener.onState("connecting", "正在连接 " + host + ":" + port);
                 SocketChannel s = LineChannel.connectChannel(host, port, 6000);
+                // Waiting for sender approval (60s) + manifest hashing can
+                // take minutes; the read timeout must cover both.
+                s.socket().setSoTimeout(1800000);
                 ctl = new LineChannel(s);
-                ctl.send("HELLO " + Fmt.tag());
+                String manual = (code == null || code.trim().isEmpty()) ? "-" : code.trim();
+                ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual);
+                listener.onState("connecting", "已连接，等待发送端批准…");
                 String head = ctl.readRequired();
-                if (!head.startsWith(MAGIC)) throw new IOException("对端不是 ShareBridge 分享端");
+                if (head.startsWith("ERR")) {
+                    throw new IOException(errText(head));
+                }
+                if (!head.startsWith(MAGIC)) throw new IOException("对端不是 ShareBridge 分享端（或协议版本不兼容）");
                 String[] m = head.split("\\|");
                 if (m.length >= 3) senderName = Fmt.unescape(m[2]);
 
+                String tokenLine = ctl.readRequired();
+                if (!tokenLine.startsWith("TOKEN ")) throw new IOException("未收到会话令牌");
+                token = tokenLine.substring(6).trim();
+                if (!isHex(token, 32)) throw new IOException("会话令牌格式无效");
+
+                String dirsLine = ctl.readRequired();
+                if (!dirsLine.startsWith("DIRS ")) throw new IOException("目录清单头错误");
+                int dirCount = parseCount(dirsLine.substring(5), "目录数无效");
+                if (dirCount < 0 || dirCount > 200000) throw new IOException("目录条目过多");
+                Set<String> seenDirs = new HashSet<>();
+                for (int i = 0; i < dirCount; i++) {
+                    String line = ctl.readRequired();
+                    if (!line.startsWith("DIR ")) throw new IOException("目录条目格式错误");
+                    String rel = Fmt.unescape(line.substring(4).trim());
+                    if (rel.isEmpty()) throw new IOException("目录路径为空");
+                    if (!seenDirs.add(rel)) throw new IOException("目录路径重复: " + rel);
+                    dirs.add(rel);
+                }
+
                 String countLine = ctl.readRequired();
                 if (!countLine.startsWith("COUNT ")) throw new IOException("清单头错误");
-                int count;
-                try {
-                    count = Integer.parseInt(countLine.substring(6).trim());
-                } catch (NumberFormatException e) {
-                    throw new IOException("清单条目数无效");
-                }
-                if (count <= 0) throw new IOException("分享清单为空");
-                if (count > 200000) throw new IOException("清单条目过多");
+                int count = parseCount(countLine.substring(6), "清单条目数无效");
+                if (count < 0 || count > 200000) throw new IOException("清单条目过多");
+                if (count == 0 && dirs.isEmpty()) throw new IOException("分享清单为空");
+                Set<String> seenRel = new HashSet<>();
+                long totalBytes = 0;
                 for (int i = 0; i < count; i++) {
                     String line = ctl.readRequired();
                     if (!line.startsWith("ITEM ")) throw new IOException("清单条目格式错误");
-                    String[] p = line.split(" ", 4);
-                    if (p.length < 4) throw new IOException("清单字段不足");
-                    long size = Long.parseLong(p[1]);
+                    String[] p = line.split(" ", 5);
+                    if (p.length < 5) throw new IOException("清单字段不足");
+                    long size;
+                    long mtime;
+                    try {
+                        size = Long.parseLong(p[1]);
+                        mtime = Long.parseLong(p[3]);
+                    } catch (NumberFormatException e) {
+                        throw new IOException("清单数值字段无效");
+                    }
+                    if (size < 0) throw new IOException("文件大小为负");
+                    if (mtime < 0) throw new IOException("文件时间无效");
+                    if (size > Long.MAX_VALUE - totalBytes) throw new IOException("清单总大小溢出");
+                    totalBytes += size;
                     String sha = "-".equals(p[2]) ? null : p[2];
-                    items.add(new Item(i, p[3], size, sha));
+                    if (sha != null && !isHex(sha, 64)) throw new IOException("校验值格式无效");
+                    String rel = Fmt.unescape(p[4]);
+                    if (rel.isEmpty()) throw new IOException("文件路径为空");
+                    if (!seenRel.add(rel)) throw new IOException("文件路径重复: " + rel);
+                    items.add(new Item(i, p[4], size, sha, mtime));
                 }
                 if (!"END".equals(ctl.readRequired())) throw new IOException("清单未正常结束");
                 manifestReady = true;
@@ -611,6 +888,7 @@ public final class TransferEngine {
                     return;
                 }
                 if (!saveDir.isDirectory() && !saveDir.mkdirs()) throw new IOException("无法创建保存目录");
+                if (verifier == null) createManifestDirs();
                 ctl.send("ACCEPT " + Fmt.escape(saveDir.getAbsolutePath()));
 
                 listener.onState("transferring", "正在接收");
@@ -649,23 +927,85 @@ public final class TransferEngine {
             }
         }
 
+        private static int parseCount(String text, String err) throws IOException {
+            try {
+                return Integer.parseInt(text.trim());
+            } catch (NumberFormatException e) {
+                throw new IOException(err);
+            }
+        }
+
+        private static boolean isHex(String v, int len) {
+            if (v == null || v.length() != len) return false;
+            for (int i = 0; i < len; i++) {
+                char c = v.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                    return false;
+            }
+            return true;
+        }
+
+        private static String errText(String head) {
+            if (head.contains("bad-code")) return "配对码不正确";
+            if (head.contains("locked")) return "配对码错误次数过多，发送端已锁定本次分享";
+            if (head.contains("busy")) return "发送端正忙（已有设备在连接）";
+            if (head.contains("rejected")) return "发送端拒绝了连接请求";
+            return "发送端拒绝连接: " + head;
+        }
+
+        /** Creates manifest empty dirs, refusing symlink escapes from saveDir. */
+        private void createManifestDirs() throws IOException {
+            String base = saveDir.getCanonicalPath();
+            for (String rel : dirs) {
+                File d = new File(saveDir, safeRel(rel));
+                if (!d.isDirectory() && !d.mkdirs() && !d.isDirectory())
+                    throw new IOException("无法创建目录 " + rel);
+                String canon = d.getCanonicalPath();
+                if (!canon.equals(base) && !canon.startsWith(base + File.separator))
+                    throw new IOException("目录路径越界: " + rel);
+            }
+        }
+
+        /**
+         * Destination for a manifest rel path. The parent directory is
+         * created, then its canonical path must stay inside saveDir, so a
+         * pre-planted symlink cannot redirect writes outside.
+         */
+        private File checkedDest(String rel) throws IOException {
+            File dest = new File(saveDir, safeRel(rel));
+            File parent = dest.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory())
+                throw new IOException("无法创建目录 " + parent);
+            String base = saveDir.getCanonicalPath();
+            String parentCanon = (parent == null ? saveDir : parent).getCanonicalPath();
+            if (!parentCanon.equals(base) && !parentCanon.startsWith(base + File.separator))
+                throw new IOException("文件路径越界: " + Fmt.unescape(rel));
+            return dest;
+        }
+
         private void pullAll(LineChannel ctl) throws IOException {
             long total = total();
             for (Item it : items) {
                 if (cancelled.get()) return;
-                File dest = new File(saveDir, safeRel(it.rel));
+                File dest = verifier == null ? checkedDest(it.rel)
+                        : new File(saveDir, safeRel(it.rel));
                 if (it.size == 0) {
-                    File parent = dest.getParentFile();
-                    if (parent != null && !parent.isDirectory()) parent.mkdirs();
-                    new FileOutputStream(dest).close();
+                    if (verifier == null) {
+                        new FileOutputStream(dest).close();
+                        if (it.mtime > 0) dest.setLastModified(it.mtime);
+                    }
                     it.verified = true;
                     listener.onItemDone(it);
                     ctl.send("DONE " + it.index);
                     continue;
                 }
-                if (dest.isFile() && dest.length() == it.size) {
+                // Only a matching manifest hash may skip an existing file.
+                // Same size alone proves nothing (large files skip pre-hash).
+                if (verifier == null && it.sha256 != null
+                        && dest.isFile() && dest.length() == it.size) {
                     String h = Fmt.sha256(dest, null);
-                    if (it.sha256 == null || it.sha256.equalsIgnoreCase(h)) {
+                    if (it.sha256.equalsIgnoreCase(h)) {
+                        if (it.mtime > 0) dest.setLastModified(it.mtime);
                         it.done.set(it.size);
                         it.verified = true;
                         stats.add(it.size);
@@ -759,6 +1099,7 @@ public final class TransferEngine {
                     try { ctl.send("FAIL " + it.index + " " + Fmt.escape(it.error)); } catch (IOException ignored) { }
                     continue;
                 }
+                if (it.mtime > 0) dest.setLastModified(it.mtime);
                 it.verified = true;
                 listener.onItemDone(it);
                 ctl.send("DONE " + it.index);
@@ -785,12 +1126,13 @@ public final class TransferEngine {
 
         private void fetchRange(Item it, File part, long offset, long len) throws IOException {
             SocketChannel s = LineChannel.connectChannel(host, port, 8000);
+            s.socket().setSoTimeout(30000);
             LineChannel ch = new LineChannel(s);
             RandomAccessFile raf = null;
             FileChannel fc = null;
             stats.conns++;
             try {
-                ch.send("GET " + it.index + " " + offset + " " + len + " " + code);
+                ch.send("GET " + it.index + " " + offset + " " + len + " " + (token == null ? "-" : token));
                 String ok = ch.readRequired();
                 if (!ok.startsWith("OK ")) throw new IOException("服务端拒绝: " + ok);
                 long expect = Long.parseLong(ok.substring(3).trim());
@@ -830,6 +1172,7 @@ public final class TransferEngine {
                 if (fc != null) fc.force(false);
                 if (got != expect) throw new IOException("字节数不足 " + got + "/" + expect);
             } finally {
+                stats.conns--;
                 closeQuietly(fc);
                 closeQuietly(raf);
                 ch.close();

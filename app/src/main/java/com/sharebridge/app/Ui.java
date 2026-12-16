@@ -60,9 +60,26 @@ public final class Ui {
     }
 
     public static TextView label(Context c, String s) {
-        TextView t = text(c, s, 11, Theme.TEXT_MUTE, Theme.mono());
+        TextView t = text(c, s, 11, Theme.TEXT_DIM, Theme.mono());
         t.setLetterSpacing(0.12f);
         return t;
+    }
+
+    /**
+     * Editorial eyebrow: short rule + uppercase wide-tracked English tag,
+     * e.g. "— 01 / SEND". Letter spacing needs API 21+, which is our min.
+     */
+    public static LinearLayout eyebrow(Context c, String s) {
+        LinearLayout r = row(c);
+        View rule = new View(c);
+        rule.setBackgroundColor(Theme.ACCENT);
+        rule.setLayoutParams(new LinearLayout.LayoutParams(Theme.dp(c, 18), Theme.dp(c, 2)));
+        r.addView(rule);
+        r.addView(hspacer(c, 10));
+        TextView t = text(c, s, 11, Theme.TEXT_DIM, Theme.mono());
+        t.setLetterSpacing(0.18f);
+        r.addView(t);
+        return r;
     }
 
     public static TextView mono(Context c, String s, float sp, int color) {
@@ -96,14 +113,23 @@ public final class Ui {
         return v;
     }
 
-    /** Primary action button: tall, accented, with a subtle inner border. */
+    /**
+     * Action button. Legacy call sites pass ACCENT for the primary action
+     * and SURFACE_HI for secondary; both are remapped here to the editorial
+     * scheme (black primary, white hairline secondary) so every screen
+     * follows without touching call sites.
+     */
     public static TextView button(Context c, String label, int bg, int fg) {
-        TextView b = text(c, label, 16, fg, Theme.display());
+        boolean primary = bg == Theme.ACCENT;
+        boolean secondary = bg == Theme.SURFACE_HI;
+        int fill = primary ? Theme.INK : secondary ? Theme.SURFACE : bg;
+        int ink = primary ? Theme.ON_INK : secondary ? Theme.TEXT : fg;
+        TextView b = text(c, label, 16, ink, Theme.uiMedium());
         b.setGravity(Gravity.CENTER);
-        int ph = Theme.dp(c, 20), pv = Theme.dp(c, 17);
+        int ph = Theme.dp(c, 20), pv = Theme.dp(c, 16);
         b.setPadding(ph, pv, ph, pv);
-        GradientDrawable d = Theme.round(c, bg, 16);
-        d.setStroke(Theme.dp(c, 1), 0x22FFFFFF);
+        GradientDrawable d = Theme.round(c, fill, 12);
+        if (!primary) d.setStroke(Theme.dp(c, 1), Theme.LINE);
         b.setBackground(d);
         b.setClickable(true);
         b.setFocusable(true);
@@ -111,21 +137,22 @@ public final class Ui {
     }
 
     public static TextView ghost(Context c, String label) {
-        TextView b = text(c, label, 14, Theme.TEXT_DIM, Theme.body());
+        TextView b = text(c, label, 14, Theme.TEXT, Theme.body());
         b.setGravity(Gravity.CENTER);
         int ph = Theme.dp(c, 14), pv = Theme.dp(c, 12);
         b.setPadding(ph, pv, ph, pv);
-        b.setBackground(Theme.roundStroke(c, 0x00000000, 12, Theme.LINE, 1));
+        b.setBackground(Theme.roundStroke(c, Theme.SURFACE, 12, Theme.LINE, 1));
         b.setClickable(true);
         return b;
     }
 
     public static TextView chip(Context c, String s, int color) {
-        TextView t = text(c, s, 11, color, Theme.mono());
+        int ink = color == Theme.ACCENT ? Theme.ACCENT_DEEP : color;
+        TextView t = text(c, s, 11, ink, Theme.mono());
         t.setGravity(Gravity.CENTER);
         int ph = Theme.dp(c, 9), pv = Theme.dp(c, 4);
         t.setPadding(ph, pv, ph, pv);
-        t.setBackground(Theme.roundStroke(c, 0x14FFFFFF, 100, 0x22FFFFFF, 1));
+        t.setBackground(Theme.roundStroke(c, Theme.BG_ELEV, 100, Theme.LINE, 1));
         return t;
     }
 
@@ -133,6 +160,15 @@ public final class Ui {
         LinearLayout l = column(c);
         l.setBackground(Theme.card(c));
         int p = Theme.dp(c, 18);
+        l.setPadding(p, p, p, p);
+        return l;
+    }
+
+    /** Near-black sheet card; children must use DARK_TEXT/DARK_DIM/NEON. */
+    public static LinearLayout darkCard(Context c) {
+        LinearLayout l = column(c);
+        l.setBackground(Theme.darkCard(c));
+        int p = Theme.dp(c, 20);
         l.setPadding(p, p, p, p);
         return l;
     }
