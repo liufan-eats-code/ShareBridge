@@ -39,6 +39,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
+import android.media.MediaPlayer;
 import android.graphics.ImageFormat;
 import android.util.LruCache;
 import android.util.Size;
@@ -66,6 +69,8 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.VideoView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -97,6 +102,7 @@ public class MainActivity extends Activity {
     private static final int REQ_EXPORT_LOG = 46;
     private static final int REQ_CAMERA = 47;
     private static final int REQ_MEDIA = 48;
+    private static final int REQ_MEDIA_UPGRADE = 49;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -225,16 +231,23 @@ public class MainActivity extends Activity {
         String dataPath;
         String bucket;
         String mime;
+        /** PHOTO/VIDEO in the merged picker; null for recordings. */
+        MediaLibrary.Kind kind;
+        boolean isVideo() { return kind == MediaLibrary.Kind.VIDEO; }
     }
     private MediaLibrary.Category mediaCategory;
     private MediaLibrary.Category pendingMediaCategory;
     private final List<MediaEntry> mediaItems = new ArrayList<>();
     private final Map<String, MediaEntry> mediaSelected = new LinkedHashMap<>();
     private String mediaFilter = "";
+    private MediaLibrary.Filter mediaFilterKind = MediaLibrary.Filter.ALL;
+    private boolean mediaRestoringFilter;
     private boolean mediaLoading;
     private boolean mediaHasMore;
     private boolean mediaFallbackAllAudio;
     private String mediaError;
+    /** Non-fatal note (e.g. one of photo/video query failed). */
+    private String mediaNotice;
     private int mediaGen;
     private int mediaRenderLimit;
     private LinearLayout mediaListView;
@@ -247,6 +260,34 @@ public class MainActivity extends Activity {
                     return value.getByteCount();
                 }
             };
+    // --- Full-screen media preview state (photos/videos only) ---
+    private View previewView;
+    private List<MediaEntry> previewList = new ArrayList<>();
+    private int previewIndex = -1;
+    private int previewGen;
+    private ZoomImageView previewImage;
+    private VideoView previewVideo;
+    private TextView previewTitle;
+    private TextView previewMeta;
+    private TextView previewCounter;
+    private TextView previewSelectBtn;
+    private TextView previewPrevBtn;
+    private TextView previewNextBtn;
+    private TextView previewStatus;
+    private LinearLayout previewVideoControls;
+    private TextView previewPlayBtn;
+    private SeekBar previewSeek;
+    private TextView previewTime;
+    private boolean previewScrubbing;
+    private Bitmap previewBitmap;
+    private final Runnable previewTick = new Runnable() {
+        @Override public void run() {
+            updatePreviewProgress();
+            if (previewView != null && previewVideo != null) {
+                ui.postDelayed(this, 250);
+            }
+        }
+    };
 
     private String deviceName;
     private String saveRoot;
@@ -362,7 +403,24 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onPause() {
+        super.onPause();
+        if (previewVideo != null && previewVideo.isPlaying()) {
+            previewVideo.pause();
+            updatePreviewPlayBtn();
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (previewView != null) {
+            closePreview();
+            return;
+        }
+        super.onBackPressed();
+    }
+
     @Override protected void onDestroy() {
+        closePreview(false);
         super.onDestroy();
         stopScanCamera();
         stopDiscovery();
@@ -1246,12 +1304,14 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int requestCode,
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_MEDIA) {
+        if (requestCode == REQ_MEDIA || requestCode == REQ_MEDIA_UPGRADE) {
             MediaLibrary.Category cat = pendingMediaCategory;
             pendingMediaCategory = null;
             if (cat != null) {
                 if (mediaPermissionGranted(cat)) {
-                    showMediaPicker(cat);
+                    // Upgrade keeps the current selection/filter; a fresh
+                    // open (or a degraded grant) starts the picker anew.
+                    showMediaPicker(cat, requestCode == REQ_MEDIA_UPGRADE);
                 } else {
                     AppLog.w("media", "媒体权限被拒绝: " + cat.label);
                     showMediaPermissionDenied(cat);
@@ -1372,6 +1432,7 @@ public class MainActivity extends Activity {
     }
 
     private void clear() {
+        closePreview(false);
         stopScanCamera();
         if (rootBrowserBar != null) {
             root.removeView(rootBrowserBar);
@@ -2713,28 +2774,73 @@ public class MainActivity extends Activity {
     private static final int MEDIA_PAGE = 500;
     private static final int MEDIA_RENDER_STEP = 120;
 
-    private boolean mediaPermissionGranted(MediaLibrary.Category cat) {
-        String perm = MediaLibrary.permissionFor(cat, Build.VERSION.SDK_INT);
-        if (perm == null) return true;
-        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) return true;
-        String partial = MediaLibrary.partialPermissionFor(cat, Build.VERSION.SDK_INT);
-        return partial != null
-                && checkSelfPermission(partial) == PackageManager.PERMISSION_GRANTED;
+    private boolean permGranted(String perm) {
+        return perm != null
+                && checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
     }
 
-    /** Entry point from the send screen: request only this category's permission. */
+    /** Current photo/video grant combination (full / one kind / partial / none). */
+    private MediaLibrary.VisualAccess visualAccess() {
+        int sdk = Build.VERSION.SDK_INT;
+        return MediaLibrary.visualAccess(sdk,
+                permGranted("android.permission.READ_MEDIA_IMAGES"),
+                permGranted("android.permission.READ_MEDIA_VIDEO"),
+                permGranted("android.permission.READ_MEDIA_VISUAL_USER_SELECTED"),
+                permGranted("android.permission.READ_EXTERNAL_STORAGE"));
+    }
+
+    /**
+     * True when the picker may open at all: recordings need their single
+     * permission; the merged picker opens with either kind granted (or
+     * Android 14 partial access) and degrades to what is authorized.
+     */
+    private boolean mediaPermissionGranted(MediaLibrary.Category cat) {
+        if (cat.isVisual()) return !visualAccess().isNone();
+        String[] perms = MediaLibrary.permissionsFor(cat, Build.VERSION.SDK_INT);
+        return perms.length == 0 || permGranted(perms[0]);
+    }
+
+    /** Permissions of this category that are not granted yet. */
+    private String[] missingMediaPermissions(MediaLibrary.Category cat) {
+        List<String> missing = new ArrayList<>();
+        for (String perm : MediaLibrary.permissionsFor(cat, Build.VERSION.SDK_INT)) {
+            if (!permGranted(perm)) missing.add(perm);
+        }
+        return missing.toArray(new String[0]);
+    }
+
+    /**
+     * Entry point from the send screen. The merged picker requests
+     * READ_MEDIA_IMAGES + READ_MEDIA_VIDEO together on Android 13+; if
+     * one is denied it still opens showing only the granted kind (with a
+     * notice and a re-request action). Already-degraded access opens
+     * directly instead of nagging with a dialog on every tap.
+     */
     private void openMediaPicker(MediaLibrary.Category cat) {
         if (mediaPermissionGranted(cat)) {
             showMediaPicker(cat);
             return;
         }
-        pendingMediaCategory = cat;
-        String perm = MediaLibrary.permissionFor(cat, Build.VERSION.SDK_INT);
-        if (perm == null) {
+        String[] missing = missingMediaPermissions(cat);
+        if (missing.length == 0) {
             showMediaPicker(cat);
             return;
         }
-        requestPermissions(new String[]{perm}, REQ_MEDIA);
+        pendingMediaCategory = cat;
+        requestPermissions(missing, REQ_MEDIA);
+    }
+
+    /** Re-requests the missing photo/video permission from inside the picker. */
+    private void upgradeMediaPermission() {
+        MediaLibrary.Category cat = mediaCategory;
+        if (cat == null) return;
+        String[] missing = missingMediaPermissions(cat);
+        if (missing.length == 0) {
+            loadMediaPage(true);
+            return;
+        }
+        pendingMediaCategory = cat;
+        requestPermissions(missing, REQ_MEDIA_UPGRADE);
     }
 
     private void showMediaPermissionDenied(final MediaLibrary.Category cat) {
@@ -2749,9 +2855,13 @@ public class MainActivity extends Activity {
                 + "权限", 26, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 10));
         v.addView(Ui.text(this,
-                "读取系统" + cat.noun + "需要你授予「"
-                        + MediaLibrary.permissionLabel(cat, Build.VERSION.SDK_INT)
-                        + "」权限，ShareBridge 只在你选择时读取所选文件用于发送。"
+                (cat.isVisual()
+                        ? "读取系统照片与视频需要你授予「照片和视频」权限（照片、视频任一即可，"
+                                + "只授予一项时只显示该类）。"
+                        : "读取系统" + cat.noun + "需要你授予「"
+                                + MediaLibrary.permissionLabel(cat, Build.VERSION.SDK_INT)
+                                + "」权限。")
+                        + "ShareBridge 只在你选择时读取所选文件用于发送。"
                         + "也可以改用普通文件选择器手动挑选，不需要这个权限。",
                 13, Theme.TEXT_DIM, Theme.body()));
         v.addView(Ui.spacer(this, 18));
@@ -2779,13 +2889,21 @@ public class MainActivity extends Activity {
     }
 
     private void showMediaPicker(MediaLibrary.Category cat) {
+        showMediaPicker(cat, false);
+    }
+
+    private void showMediaPicker(MediaLibrary.Category cat, boolean preserve) {
         screen = "media";
         mediaCategory = cat;
-        mediaFilter = "";
+        if (!preserve) {
+            mediaFilter = "";
+            mediaFilterKind = MediaLibrary.Filter.ALL;
+            mediaSelected.clear();
+        }
         mediaItems.clear();
-        mediaSelected.clear();
         mediaFallbackAllAudio = false;
         mediaError = null;
+        mediaNotice = null;
         mediaHasMore = false;
         mediaRenderLimit = MEDIA_RENDER_STEP;
         clear();
@@ -2800,12 +2918,29 @@ public class MainActivity extends Activity {
                 cat == MediaLibrary.Category.RECORDINGS
                         ? "来自系统录音目录（Recordings、MIUI/sound_recorder 等），按时间倒序。"
                                 + "可多选，确认后加入待发送列表。"
-                        : "来自系统媒体库，按时间倒序。可多选，确认后加入待发送列表。",
+                        : "照片与视频混排，按时间倒序（视频带 ▶ 与时长）。"
+                                + "点行勾选，点缩略图或「预览」全览；可多选，确认后加入待发送列表。",
                 12, Theme.TEXT_DIM, Theme.body()));
         v.addView(Ui.spacer(this, 14));
+        if (cat.isVisual()) {
+            String[] labels = new String[MediaLibrary.Filter.values().length];
+            for (int i = 0; i < labels.length; i++) {
+                labels[i] = MediaLibrary.Filter.values()[i].label;
+            }
+            ChoiceRow filterRow = new ChoiceRow(this, labels, mediaFilterKind.ordinal());
+            filterRow.setOnPick(new ChoiceRow.OnPick() {
+                @Override public void onPick(int index, String label) {
+                    mediaFilterKind = MediaLibrary.Filter.values()[index];
+                    mediaRenderLimit = MEDIA_RENDER_STEP;
+                    renderMediaList();
+                }
+            });
+            v.addView(filterRow);
+            v.addView(Ui.spacer(this, 12));
+        }
 
         final EditText filterBox = new EditText(this);
-        filterBox.setHint("按名称搜索" + cat.noun);
+        filterBox.setHint(cat.isVisual() ? "按名称搜索照片与视频" : "按名称搜索" + cat.noun);
         filterBox.setHintTextColor(Theme.TEXT_MUTE);
         filterBox.setTextColor(Theme.TEXT);
         filterBox.setTextSize(14);
@@ -2816,6 +2951,7 @@ public class MainActivity extends Activity {
         filterBox.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                if (mediaRestoringFilter) return;
                 mediaFilter = s.toString().trim();
                 mediaRenderLimit = MEDIA_RENDER_STEP;
                 // Debounce, then re-query so search reaches past the first page.
@@ -2828,6 +2964,12 @@ public class MainActivity extends Activity {
             }
             @Override public void afterTextChanged(android.text.Editable s) { }
         });
+        if (preserve && !mediaFilter.isEmpty()) {
+            mediaRestoringFilter = true;
+            filterBox.setText(mediaFilter);
+            filterBox.setSelection(mediaFilter.length());
+            mediaRestoringFilter = false;
+        }
         v.addView(filterBox);
         v.addView(Ui.spacer(this, 12));
 
@@ -2840,45 +2982,112 @@ public class MainActivity extends Activity {
         loadMediaPage(true);
     }
 
-    private Uri mediaCollectionUri(MediaLibrary.Category cat) {
-        switch (cat) {
-            case RECORDINGS:
-                return MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-            case PHOTOS:
-                return MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-            default:
-                return MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+    private Uri mediaCollectionUri(MediaLibrary.Category cat, MediaLibrary.Kind kind) {
+        if (cat == MediaLibrary.Category.RECORDINGS) {
+            return MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
         }
+        return kind == MediaLibrary.Kind.VIDEO
+                ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
     }
 
-    /** Loads the next page (or the first page when reset) off the UI thread. */
+    private static final java.util.Comparator<MediaEntry> MEDIA_NEWEST_FIRST =
+            new java.util.Comparator<MediaEntry>() {
+                @Override public int compare(MediaEntry a, MediaEntry b) {
+                    return MediaLibrary.compareNewestFirst(
+                            a.dateSec, a.id, a.uri.toString(),
+                            b.dateSec, b.id, b.uri.toString());
+                }
+            };
+
+    /**
+     * Loads the next page (or the first page when reset) off the UI thread.
+     * The merged picker queries Images and Video separately - only the
+     * authorized kinds, so a denied category is never touched - each with
+     * its own offset (rows of that kind already loaded), then merges the
+     * page newest-first. A page is up to MEDIA_PAGE rows per kind; this
+     * keeps paging exact (nothing skipped or repeated) without relying on
+     * MediaStore.Files permission filtering, which varies by OEM.
+     */
     private void loadMediaPage(final boolean reset) {
         final MediaLibrary.Category cat = mediaCategory;
         if (cat == null) return;
         final int gen = ++mediaGen;
         final String filter = mediaFilter;
-        final int offset = reset ? 0 : mediaItems.size();
+        final MediaLibrary.VisualAccess access = visualAccess();
+        int photoOffset = 0;
+        int videoOffset = 0;
+        int audioOffset = 0;
+        if (!reset) {
+            for (MediaEntry e : mediaItems) {
+                if (e.kind == MediaLibrary.Kind.PHOTO) photoOffset++;
+                else if (e.kind == MediaLibrary.Kind.VIDEO) videoOffset++;
+                else audioOffset++;
+            }
+        }
+        final int fPhotoOffset = photoOffset;
+        final int fVideoOffset = videoOffset;
+        final int fAudioOffset = audioOffset;
         mediaLoading = true;
         if (reset) {
             mediaItems.clear();
             mediaError = null;
+            mediaNotice = null;
             mediaHasMore = false;
             if (filter.isEmpty()) mediaFallbackAllAudio = false;
         }
         renderMediaList();
         new Thread(new Runnable() {
             @Override public void run() {
-                List<MediaEntry> page = null;
+                List<MediaEntry> page = new ArrayList<>();
                 boolean fallback = false;
+                boolean hasMore = false;
                 String error = null;
+                String notice = null;
                 try {
-                    page = queryMediaPage(cat, filter, offset, false);
-                    if (cat == MediaLibrary.Category.RECORDINGS && reset
-                            && filter.isEmpty() && page.isEmpty()) {
-                        // No recorder directory matched: fall back to all audio
-                        // and say so, instead of showing an empty picker.
-                        page = queryMediaPage(cat, filter, 0, true);
-                        fallback = !page.isEmpty();
+                    if (cat.isVisual()) {
+                        int queried = 0;
+                        int failed = 0;
+                        String firstError = null;
+                        for (MediaLibrary.Kind kind : MediaLibrary.Kind.values()) {
+                            if (!access.canRead(kind)) continue;
+                            queried++;
+                            try {
+                                int off = kind == MediaLibrary.Kind.PHOTO
+                                        ? fPhotoOffset : fVideoOffset;
+                                List<MediaEntry> rows =
+                                        queryMediaPage(cat, kind, filter, off, false);
+                                if (rows.size() >= MEDIA_PAGE) hasMore = true;
+                                page.addAll(rows);
+                            } catch (SecurityException e) {
+                                failed++;
+                                if (firstError == null) {
+                                    firstError = "没有读取" + kind.label + "的权限";
+                                }
+                            } catch (Exception e) {
+                                failed++;
+                                if (firstError == null) {
+                                    firstError = e.getMessage() == null
+                                            ? "读取" + kind.label + "失败" : e.getMessage();
+                                }
+                            }
+                        }
+                        if (queried == 0) {
+                            error = "没有读取照片与视频的权限";
+                        } else if (failed == queried) {
+                            error = firstError;
+                        } else if (failed > 0) {
+                            notice = firstError + "，下面只显示其余媒体。";
+                        }
+                    } else {
+                        page = queryMediaPage(cat, null, filter, fAudioOffset, false);
+                        if (reset && filter.isEmpty() && page.isEmpty()) {
+                            // No recorder directory matched: fall back to all
+                            // audio and say so, instead of an empty picker.
+                            page = queryMediaPage(cat, null, filter, 0, true);
+                            fallback = !page.isEmpty();
+                        }
+                        hasMore = page.size() >= MEDIA_PAGE;
                     }
                 } catch (SecurityException e) {
                     error = "没有读取" + cat.noun + "的权限";
@@ -2887,7 +3096,9 @@ public class MainActivity extends Activity {
                 }
                 final List<MediaEntry> fPage = page;
                 final boolean fFallback = fallback;
+                final boolean fHasMore = hasMore;
                 final String fError = error;
+                final String fNotice = notice;
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (gen != mediaGen || mediaListView == null) return;
@@ -2895,18 +3106,20 @@ public class MainActivity extends Activity {
                         if (fError != null) {
                             mediaError = fError;
                             AppLog.w("media", "媒体查询失败 " + cat.label + ": " + fError);
-                        } else if (fPage != null) {
-                            java.util.Set<String> seen = new LinkedHashSet<>();
-                            for (MediaEntry e : mediaItems) seen.add(e.uri.toString());
-                            int added = 0;
-                            for (MediaEntry e : fPage) {
-                                if (seen.add(e.uri.toString())) {
-                                    mediaItems.add(e);
-                                    added++;
-                                }
-                            }
-                            mediaHasMore = fPage.size() >= MEDIA_PAGE && added > 0;
+                        } else {
+                            int before = mediaItems.size();
+                            List<MediaEntry> merged = MediaLibrary.mergeSorted(
+                                    mediaItems, fPage, MEDIA_NEWEST_FIRST,
+                                    new java.util.function.Function<MediaEntry, String>() {
+                                        @Override public String apply(MediaEntry e) {
+                                            return e.uri.toString();
+                                        }
+                                    });
+                            mediaItems.clear();
+                            mediaItems.addAll(merged);
+                            mediaHasMore = fHasMore && mediaItems.size() > before;
                             if (reset) mediaFallbackAllAudio = fFallback;
+                            mediaNotice = fNotice;
                             AppLog.i("media", "媒体列表 " + cat.label + " 本页 "
                                     + fPage.size() + " 条，累计 " + mediaItems.size()
                                     + (mediaFallbackAllAudio ? "（全部音频回退）" : ""));
@@ -2918,7 +3131,8 @@ public class MainActivity extends Activity {
         }, "media-query").start();
     }
 
-    private List<MediaEntry> queryMediaPage(MediaLibrary.Category cat, String filter,
+    private List<MediaEntry> queryMediaPage(MediaLibrary.Category cat,
+                                            MediaLibrary.Kind kind, String filter,
                                             int offset, boolean allAudio) throws Exception {
         int sdk = Build.VERSION.SDK_INT;
         List<String> cols = new ArrayList<>();
@@ -2931,7 +3145,8 @@ public class MainActivity extends Activity {
         cols.add(MediaStore.MediaColumns.DATA);
         if (sdk >= 29) cols.add("relative_path");
         cols.add("bucket_display_name");
-        if (cat.hasDuration() && sdk >= 29) cols.add("duration");
+        if (sdk >= 29 && (cat == MediaLibrary.Category.RECORDINGS
+                || kind == MediaLibrary.Kind.VIDEO)) cols.add("duration");
         String[] projection = cols.toArray(new String[0]);
 
         List<String> where = new ArrayList<>();
@@ -2967,7 +3182,7 @@ public class MainActivity extends Activity {
         String[] selectionArgs = args.isEmpty() ? null : args.toArray(new String[0]);
         String sort = MediaStore.MediaColumns.DATE_ADDED + " DESC, "
                 + MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
-        Uri collection = mediaCollectionUri(cat);
+        Uri collection = mediaCollectionUri(cat, kind);
         Cursor c;
         if (sdk >= 30) {
             android.os.Bundle q = new android.os.Bundle();
@@ -2997,10 +3212,13 @@ public class MainActivity extends Activity {
             int durI = c.getColumnIndex("duration");
             while (c.moveToNext()) {
                 MediaEntry e = new MediaEntry();
+                e.kind = kind;
                 e.id = idI >= 0 ? c.getLong(idI) : 0;
                 e.uri = ContentUris.withAppendedId(collection, e.id);
                 e.name = nameI >= 0 ? c.getString(nameI) : null;
-                if (e.name == null || e.name.isEmpty()) e.name = cat.noun + "-" + e.id;
+                if (e.name == null || e.name.isEmpty()) {
+                    e.name = (kind == null ? cat.noun : kind.label) + "-" + e.id;
+                }
                 e.size = sizeI >= 0 && !c.isNull(sizeI) ? c.getLong(sizeI) : 0;
                 long added = addedI >= 0 ? c.getLong(addedI) : 0;
                 long modified = modifiedI >= 0 ? c.getLong(modifiedI) : 0;
@@ -3025,9 +3243,12 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    /** Loaded rows after the search box and the 全部/照片/视频 filter. */
     private List<MediaEntry> filteredMedia() {
         List<MediaEntry> shown = new ArrayList<>();
         for (MediaEntry e : mediaItems) {
+            if (mediaCategory != null && mediaCategory.isVisual()
+                    && !mediaFilterKind.matches(e.kind)) continue;
             if (MediaLibrary.matches(e.name, e.bucket, mediaFilter)) shown.add(e);
         }
         return shown;
@@ -3037,6 +3258,25 @@ public class MainActivity extends Activity {
         if (mediaListView == null || mediaCategory == null) return;
         MediaLibrary.Category cat = mediaCategory;
         mediaListView.removeAllViews();
+        if (cat.isVisual()) {
+            String degraded = visualAccess().degradedNotice();
+            if (degraded != null) {
+                LinearLayout note = Ui.card(this);
+                note.addView(Ui.text(this, degraded, 12, Theme.AMBER, Theme.body()));
+                note.addView(Ui.spacer(this, 10));
+                TextView upgrade = Ui.ghost(this, "补充授权");
+                upgrade.setOnClickListener(x -> upgradeMediaPermission());
+                note.addView(upgrade);
+                mediaListView.addView(note);
+                mediaListView.addView(Ui.spacer(this, 12));
+            }
+        }
+        if (mediaNotice != null) {
+            LinearLayout note = Ui.card(this);
+            note.addView(Ui.text(this, mediaNotice, 12, Theme.AMBER, Theme.body()));
+            mediaListView.addView(note);
+            mediaListView.addView(Ui.spacer(this, 12));
+        }
         if (mediaFallbackAllAudio) {
             LinearLayout note = Ui.card(this);
             note.addView(Ui.text(this,
@@ -3055,13 +3295,17 @@ public class MainActivity extends Activity {
             } else if (mediaLoading) {
                 msg = "正在读取" + cat.noun + "…";
             } else if (!mediaFilter.isEmpty()) {
-                msg = "没有匹配「" + mediaFilter + "」的" + cat.noun;
+                msg = "没有匹配「" + mediaFilter + "」的"
+                        + (cat.isVisual() ? mediaFilterKind.label : cat.noun);
+            } else if (cat.isVisual() && mediaFilterKind != MediaLibrary.Filter.ALL) {
+                msg = "已加载的媒体里没有" + mediaFilterKind.label
+                        + "（可切回「全部」或加载更多）。";
             } else if (cat == MediaLibrary.Category.RECORDINGS) {
                 msg = "没有找到系统录音。录音通常在 Recordings、MIUI/sound_recorder"
                         + " 或 Sounds/Recordings 目录；如果你的录音不在媒体库里，"
                         + "可用下方文件选择器手动添加。";
             } else {
-                msg = "媒体库里没有" + cat.noun + "。可用下方文件选择器手动添加。";
+                msg = "媒体库里没有照片与视频。可用下方文件选择器手动添加。";
             }
             card.addView(Ui.text(this, msg, 13, Theme.TEXT_DIM, Theme.body()));
             if (!mediaLoading) {
@@ -3123,16 +3367,37 @@ public class MainActivity extends Activity {
                 Theme.dp(this, 10), Theme.dp(this, 6));
         r.addView(box);
         if (mediaCategory.hasThumbnail()) {
-            ImageView iv = new ImageView(this);
             int size = Theme.dp(this, 52);
-            iv.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+            FrameLayout thumb = new FrameLayout(this);
+            thumb.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+            ImageView iv = new ImageView(this);
+            iv.setLayoutParams(new FrameLayout.LayoutParams(size, size));
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             iv.setBackground(Theme.round(this, Theme.SURFACE_HI, 8));
             iv.setTag(key);
             Bitmap cached = thumbCache.get(key);
             if (cached != null) iv.setImageBitmap(cached);
             else loadThumb(iv, e);
-            r.addView(iv);
+            thumb.addView(iv);
+            if (e.isVideo()) {
+                TextView badge = Ui.text(this,
+                        "▶ " + MediaLibrary.formatDuration(e.durationMs),
+                        9, 0xFFFFFFFF, Theme.mono());
+                badge.setPadding(Theme.dp(this, 5), Theme.dp(this, 2),
+                        Theme.dp(this, 5), Theme.dp(this, 2));
+                badge.setBackground(Theme.round(this, 0xB3191817, 6));
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.gravity = Gravity.BOTTOM | Gravity.END;
+                blp.setMargins(0, 0, Theme.dp(this, 3), Theme.dp(this, 3));
+                thumb.addView(badge, blp);
+            }
+            // Thumbnail tap = full preview; row tap = select. Distinct.
+            thumb.setClickable(true);
+            thumb.setContentDescription("预览 " + e.name);
+            thumb.setOnClickListener(x -> openPreview(e));
+            r.addView(thumb);
             r.addView(Ui.hspacer(this, 12));
         } else {
             TextView glyph = Ui.text(this, "♪", 22, Theme.ACCENT_DEEP, Theme.body());
@@ -3155,7 +3420,9 @@ public class MainActivity extends Activity {
         }
         if (meta.length() > 0) meta.append(" · ");
         meta.append(Fmt.bytes(e.size));
-        if (mediaCategory.hasDuration()) {
+        if (e.isVideo()) {
+            meta.append(" · ▶ ").append(MediaLibrary.formatDuration(e.durationMs));
+        } else if (mediaCategory == MediaLibrary.Category.RECORDINGS) {
             meta.append(" · ").append(MediaLibrary.formatDuration(e.durationMs));
         }
         String where = e.relativePath != null && !e.relativePath.isEmpty()
@@ -3167,6 +3434,15 @@ public class MainActivity extends Activity {
         col.addView(metaView);
         r.addView(col, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (mediaCategory.hasThumbnail()) {
+            TextView preview = Ui.ghost(this, "预览");
+            preview.setTextSize(12);
+            preview.setPadding(Theme.dp(this, 10), Theme.dp(this, 8),
+                    Theme.dp(this, 10), Theme.dp(this, 8));
+            preview.setOnClickListener(x -> openPreview(e));
+            r.addView(Ui.hspacer(this, 8));
+            r.addView(preview);
+        }
         r.setClickable(true);
         r.setOnClickListener(x -> {
             if (mediaSelected.remove(key) == null) mediaSelected.put(key, e);
@@ -3181,7 +3457,7 @@ public class MainActivity extends Activity {
     /** Async thumbnail with an in-memory cache; stale rows never get painted. */
     private void loadThumb(final ImageView iv, final MediaEntry e) {
         final String key = e.uri.toString();
-        final MediaLibrary.Category cat = mediaCategory;
+        final MediaLibrary.Kind kind = e.kind;
         thumbPool.execute(new Runnable() {
             @Override public void run() {
                 Bitmap bmp = null;
@@ -3189,11 +3465,11 @@ public class MainActivity extends Activity {
                     if (Build.VERSION.SDK_INT >= 29) {
                         bmp = getContentResolver().loadThumbnail(
                                 e.uri, new Size(160, 160), null);
-                    } else if (cat == MediaLibrary.Category.PHOTOS) {
+                    } else if (kind == MediaLibrary.Kind.PHOTO) {
                         bmp = MediaStore.Images.Thumbnails.getThumbnail(
                                 getContentResolver(), e.id,
                                 MediaStore.Images.Thumbnails.MINI_KIND, null);
-                    } else if (cat == MediaLibrary.Category.VIDEOS) {
+                    } else if (kind == MediaLibrary.Kind.VIDEO) {
                         bmp = MediaStore.Video.Thumbnails.getThumbnail(
                                 getContentResolver(), e.id,
                                 MediaStore.Video.Thumbnails.MINI_KIND, null);
@@ -3277,7 +3553,7 @@ public class MainActivity extends Activity {
         mediaSelected.clear();
         AppLog.i("media", "添加媒体到待发送 " + mediaCategory.label
                 + " 新增 " + added + " 重复跳过 " + dup);
-        toast("已添加 " + added + " 个" + mediaCategory.noun
+        toast("已添加 " + added + " 项" + mediaCategory.noun
                 + (dup > 0 ? "，跳过已在列表中的 " + dup + " 个" : ""));
         showSend();
     }
@@ -3311,6 +3587,477 @@ public class MainActivity extends Activity {
         }
         long mtime = e.dateSec > 0 ? e.dateSec * 1000L : 0;
         return new Source.FromUri(getContentResolver(), e.uri, e.name, e.size, e.name, mtime);
+    }
+
+
+    // ------------------------------------------------------- Media preview
+
+    /**
+     * Full-screen preview over the picker (photos/videos only; recordings
+     * have no preview). Navigation is limited to the currently loaded,
+     * filtered list. Selecting here syncs back to the list on close.
+     */
+    private void openPreview(MediaEntry entry) {
+        closePreview(false);
+        previewList = filteredMedia();
+        int index = -1;
+        for (int i = 0; i < previewList.size(); i++) {
+            if (previewList.get(i).uri.equals(entry.uri)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            previewList = new ArrayList<>();
+            previewList.add(entry);
+            index = 0;
+        }
+        buildPreviewView();
+        showPreviewAt(index);
+    }
+
+    private TextView previewChip(String label) {
+        TextView t = Ui.text(this, label, 14, Theme.DARK_TEXT, Theme.body());
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(Theme.dp(this, 14), Theme.dp(this, 10),
+                Theme.dp(this, 14), Theme.dp(this, 10));
+        t.setBackground(Theme.roundStroke(this, Theme.DARK_SURFACE, 12,
+                Theme.DARK_LINE, 1));
+        t.setClickable(true);
+        return t;
+    }
+
+    private void buildPreviewView() {
+        LinearLayout v = Ui.column(this);
+        v.setBackgroundColor(Theme.DARK_BG);
+        int pad = Theme.dp(this, 16);
+        v.setPadding(pad, Theme.dp(this, 14), pad, Theme.dp(this, 16));
+
+        LinearLayout top = Ui.row(this);
+        TextView back = previewChip("← 返回");
+        back.setOnClickListener(x -> closePreview());
+        top.addView(back);
+        top.addView(Ui.hspacer(this, 12));
+        previewCounter = Ui.mono(this, "", 13, Theme.DARK_DIM);
+        top.addView(previewCounter);
+        top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        previewSelectBtn = previewChip("☐ 勾选");
+        previewSelectBtn.setOnClickListener(x -> togglePreviewSelect());
+        top.addView(previewSelectBtn);
+        v.addView(top);
+        v.addView(Ui.spacer(this, 12));
+
+        FrameLayout stage = new FrameLayout(this);
+        previewImage = new ZoomImageView(this);
+        previewImage.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        previewImage.setOnSwipe(new ZoomImageView.OnSwipe() {
+            @Override public void onSwipe(float dx, float dy) {
+                swipePreview(dx, dy);
+            }
+        });
+        stage.addView(previewImage);
+        previewVideo = new VideoView(this);
+        FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        vlp.gravity = Gravity.CENTER;
+        previewVideo.setLayoutParams(vlp);
+        previewVideo.setVisibility(View.GONE);
+        final float[] videoDown = new float[2];
+        previewVideo.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View view, android.view.MotionEvent e) {
+                if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+                    videoDown[0] = e.getX();
+                    videoDown[1] = e.getY();
+                } else if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                    float dx = e.getX() - videoDown[0];
+                    float dy = e.getY() - videoDown[1];
+                    if (Math.abs(dx) > Theme.dp(MainActivity.this, 64)) {
+                        swipePreview(dx, dy);
+                    } else if (Math.abs(dx) < Theme.dp(MainActivity.this, 12)
+                            && Math.abs(dy) < Theme.dp(MainActivity.this, 12)) {
+                        togglePreviewPlay();
+                    }
+                }
+                return true;
+            }
+        });
+        previewVideo.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+            @Override public void onPrepared(MediaPlayer mp) {
+                if (previewView == null) return;
+                previewStatus.setVisibility(View.GONE);
+                previewVideo.start();
+                updatePreviewPlayBtn();
+                ui.removeCallbacks(previewTick);
+                ui.post(previewTick);
+            }
+        });
+        previewVideo.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+            @Override public void onCompletion(MediaPlayer mp) {
+                updatePreviewPlayBtn();
+                updatePreviewProgress();
+            }
+        });
+        previewVideo.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+            @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                if (previewStatus != null) {
+                    previewStatus.setText("无法播放此视频（格式可能不受支持），仍可勾选发送。");
+                    previewStatus.setVisibility(View.VISIBLE);
+                }
+                updatePreviewPlayBtn();
+                return true;
+            }
+        });
+        stage.addView(previewVideo);
+        previewStatus = Ui.text(this, "", 13, Theme.DARK_DIM, Theme.body());
+        previewStatus.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.gravity = Gravity.CENTER;
+        previewStatus.setLayoutParams(slp);
+        stage.addView(previewStatus);
+        previewPrevBtn = previewChip("‹");
+        previewPrevBtn.setTextSize(22);
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.gravity = Gravity.CENTER_VERTICAL | Gravity.START;
+        previewPrevBtn.setLayoutParams(plp);
+        previewPrevBtn.setOnClickListener(x ->
+                showPreviewAt(MediaLibrary.previewPrev(previewIndex, previewList.size())));
+        stage.addView(previewPrevBtn);
+        previewNextBtn = previewChip("›");
+        previewNextBtn.setTextSize(22);
+        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+        previewNextBtn.setLayoutParams(nlp);
+        previewNextBtn.setOnClickListener(x ->
+                showPreviewAt(MediaLibrary.previewNext(previewIndex, previewList.size())));
+        stage.addView(previewNextBtn);
+        v.addView(stage, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        v.addView(Ui.spacer(this, 12));
+
+        previewVideoControls = Ui.row(this);
+        previewPlayBtn = previewChip("▶ 播放");
+        previewPlayBtn.setOnClickListener(x -> togglePreviewPlay());
+        previewVideoControls.addView(previewPlayBtn);
+        previewVideoControls.addView(Ui.hspacer(this, 10));
+        previewSeek = new SeekBar(this);
+        previewSeek.setMax(1000);
+        previewSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress,
+                                                    boolean fromUser) {
+                if (fromUser && previewVideo != null) {
+                    int dur = previewVideo.getDuration();
+                    if (dur > 0) {
+                        previewTime.setText(previewClock(progress * (long) dur / 1000)
+                                + " / " + previewClock(dur));
+                    }
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                previewScrubbing = true;
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                previewScrubbing = false;
+                if (previewVideo != null) {
+                    int dur = previewVideo.getDuration();
+                    if (dur > 0) {
+                        previewVideo.seekTo((int) (bar.getProgress() * (long) dur / 1000));
+                    }
+                }
+                updatePreviewProgress();
+            }
+        });
+        previewVideoControls.addView(previewSeek, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        previewVideoControls.addView(Ui.hspacer(this, 10));
+        previewTime = Ui.mono(this, "0:00 / --:--", 12, Theme.DARK_DIM);
+        previewVideoControls.addView(previewTime);
+        previewVideoControls.setVisibility(View.GONE);
+        v.addView(previewVideoControls);
+        v.addView(Ui.spacer(this, 10));
+
+        previewTitle = Ui.text(this, "", 15, Theme.DARK_TEXT, Theme.body());
+        previewTitle.setMaxLines(1);
+        previewTitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        v.addView(previewTitle);
+        v.addView(Ui.spacer(this, 4));
+        previewMeta = Ui.mono(this, "", 11, Theme.DARK_DIM);
+        previewMeta.setMaxLines(2);
+        v.addView(previewMeta);
+
+        previewView = v;
+        root.addView(v, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private String previewClock(long ms) {
+        return ms <= 0 ? "0:00" : MediaLibrary.formatDuration(ms);
+    }
+
+    private void swipePreview(float dx, float dy) {
+        int target = MediaLibrary.previewIndexForSwipe(previewIndex,
+                previewList.size(), dx, dy, Theme.dp(this, 64));
+        if (target >= 0 && target != previewIndex) showPreviewAt(target);
+    }
+
+    private void showPreviewAt(int index) {
+        int clamped = MediaLibrary.clampPreviewIndex(index, previewList.size());
+        if (clamped < 0 || previewView == null) return;
+        previewIndex = clamped;
+        final MediaEntry e = previewList.get(clamped);
+        final int gen = ++previewGen;
+        releasePreviewMedia();
+        previewCounter.setText((clamped + 1) + " / " + previewList.size());
+        previewPrevBtn.setAlpha(clamped > 0 ? 1f : 0.35f);
+        previewNextBtn.setAlpha(clamped < previewList.size() - 1 ? 1f : 0.35f);
+        previewTitle.setText(e.name);
+        StringBuilder meta = new StringBuilder();
+        meta.append(e.kind == null ? "" : e.kind.label);
+        meta.append(" · ").append(Fmt.bytes(e.size));
+        if (e.dateSec > 0) {
+            meta.append(" · ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm",
+                    Locale.US).format(new Date(e.dateSec * 1000L)));
+        }
+        if (e.isVideo()) {
+            meta.append(" · ▶ ").append(MediaLibrary.formatDuration(e.durationMs));
+        }
+        String where = e.relativePath != null && !e.relativePath.isEmpty()
+                ? e.relativePath : e.bucket;
+        if (where != null && !where.isEmpty()) meta.append(" · ").append(where);
+        previewMeta.setText(meta.toString());
+        updatePreviewSelectBtn();
+        if (e.isVideo()) {
+            previewImage.setVisibility(View.GONE);
+            previewVideo.setVisibility(View.VISIBLE);
+            previewVideoControls.setVisibility(View.VISIBLE);
+            previewSeek.setProgress(0);
+            previewTime.setText("0:00 / " + previewClock(e.durationMs));
+            previewStatus.setText("正在加载视频…");
+            previewStatus.setVisibility(View.VISIBLE);
+            updatePreviewPlayBtn();
+            try {
+                previewVideo.setVideoURI(e.uri);
+            } catch (Exception ex) {
+                previewStatus.setText("无法播放此视频，仍可勾选发送。");
+            }
+        } else {
+            previewVideo.setVisibility(View.GONE);
+            previewVideoControls.setVisibility(View.GONE);
+            previewImage.setVisibility(View.VISIBLE);
+            previewImage.setBitmap(null);
+            previewStatus.setText("正在加载照片…");
+            previewStatus.setVisibility(View.VISIBLE);
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    Bitmap bmp = null;
+                    String error = null;
+                    try {
+                        bmp = decodePreviewBitmap(e);
+                    } catch (Exception ex) {
+                        error = ex.getMessage();
+                    }
+                    final Bitmap fBmp = bmp;
+                    final String fError = error;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (gen != previewGen || previewView == null) {
+                                if (fBmp != null) fBmp.recycle();
+                                return;
+                            }
+                            if (fBmp != null) {
+                                Bitmap old = previewBitmap;
+                                previewBitmap = fBmp;
+                                previewImage.setBitmap(fBmp);
+                                if (old != null && old != fBmp) old.recycle();
+                                previewStatus.setVisibility(View.GONE);
+                            } else {
+                                previewStatus.setText("无法解码此照片"
+                                        + (fError == null ? "" : "：" + fError)
+                                        + "，仍可勾选发送。");
+                                previewStatus.setVisibility(View.VISIBLE);
+                            }
+                        }
+                    });
+                }
+            }, "media-preview").start();
+        }
+    }
+
+    /**
+     * Decodes a photo sampled to screen size on a background thread, so a
+     * 100MP original never lands in memory at full resolution. Retries
+     * with a larger sample on OOM; applies EXIF rotation when available.
+     */
+    private Bitmap decodePreviewBitmap(MediaEntry e) throws Exception {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int reqW = Math.max(dm.widthPixels, dm.heightPixels);
+        int reqH = reqW;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        InputStream in = getContentResolver().openInputStream(e.uri);
+        if (in == null) throw new Exception("无法打开文件");
+        try {
+            BitmapFactory.decodeStream(in, null, bounds);
+        } finally {
+            in.close();
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw new Exception("不是可解码的图片");
+        }
+        int sample = MediaLibrary.sampleSizeFor(
+                bounds.outWidth, bounds.outHeight, reqW, reqH);
+        Bitmap bmp = null;
+        for (int attempt = 0; attempt < 3 && bmp == null; attempt++) {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            InputStream stream = getContentResolver().openInputStream(e.uri);
+            if (stream == null) throw new Exception("无法打开文件");
+            try {
+                bmp = BitmapFactory.decodeStream(stream, null, opts);
+            } catch (OutOfMemoryError oom) {
+                bmp = null;
+            } finally {
+                stream.close();
+            }
+            sample *= 2;
+        }
+        if (bmp == null) throw new Exception("内存不足");
+        int rotation = previewExifRotation(e);
+        if (rotation != 0) {
+            Matrix m = new Matrix();
+            m.postRotate(rotation);
+            Bitmap rotated = Bitmap.createBitmap(
+                    bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+            if (rotated != bmp) {
+                bmp.recycle();
+                bmp = rotated;
+            }
+        }
+        return bmp;
+    }
+
+    private int previewExifRotation(MediaEntry e) {
+        try {
+            ExifInterface exif = null;
+            if (e.dataPath != null && new File(e.dataPath).canRead()) {
+                exif = new ExifInterface(e.dataPath);
+            } else if (Build.VERSION.SDK_INT >= 24) {
+                InputStream in = getContentResolver().openInputStream(e.uri);
+                if (in == null) return 0;
+                try {
+                    exif = new ExifInterface(in);
+                } finally {
+                    in.close();
+                }
+            }
+            if (exif == null) return 0;
+            int orientation = exif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            switch (orientation) {
+                case ExifInterface.ORIENTATION_ROTATE_90: return 90;
+                case ExifInterface.ORIENTATION_ROTATE_180: return 180;
+                case ExifInterface.ORIENTATION_ROTATE_270: return 270;
+                default: return 0;
+            }
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private void togglePreviewSelect() {
+        if (previewIndex < 0 || previewIndex >= previewList.size()) return;
+        MediaEntry e = previewList.get(previewIndex);
+        String key = e.uri.toString();
+        if (mediaSelected.remove(key) == null) mediaSelected.put(key, e);
+        updatePreviewSelectBtn();
+        updateMediaBar();
+    }
+
+    private void updatePreviewSelectBtn() {
+        if (previewSelectBtn == null || previewIndex < 0
+                || previewIndex >= previewList.size()) return;
+        boolean on = mediaSelected.containsKey(
+                previewList.get(previewIndex).uri.toString());
+        previewSelectBtn.setText(on ? "☑ 已选" : "☐ 勾选");
+        previewSelectBtn.setTextColor(on ? Theme.NEON : Theme.DARK_TEXT);
+    }
+
+    private void togglePreviewPlay() {
+        if (previewVideo == null) return;
+        if (previewVideo.isPlaying()) previewVideo.pause();
+        else previewVideo.start();
+        updatePreviewPlayBtn();
+        ui.removeCallbacks(previewTick);
+        ui.post(previewTick);
+    }
+
+    private void updatePreviewPlayBtn() {
+        if (previewPlayBtn == null) return;
+        boolean playing = previewVideo != null && previewVideo.isPlaying();
+        previewPlayBtn.setText(playing ? "❚❚ 暂停" : "▶ 播放");
+    }
+
+    private void updatePreviewProgress() {
+        if (previewVideo == null || previewSeek == null || previewScrubbing) return;
+        int dur = previewVideo.getDuration();
+        int pos = previewVideo.getCurrentPosition();
+        if (dur > 0) {
+            previewSeek.setProgress((int) (pos * 1000L / dur));
+            previewTime.setText(previewClock(pos) + " / " + previewClock(dur));
+        }
+    }
+
+    /** Stops video playback and frees the decoded photo, keeping the shell. */
+    private void releasePreviewMedia() {
+        ui.removeCallbacks(previewTick);
+        if (previewVideo != null) {
+            try {
+                previewVideo.stopPlayback();
+            } catch (Exception ignored) { }
+        }
+        if (previewImage != null) previewImage.setBitmap(null);
+        if (previewBitmap != null) {
+            previewBitmap.recycle();
+            previewBitmap = null;
+        }
+    }
+
+    private void closePreview() {
+        closePreview(true);
+    }
+
+    private void closePreview(boolean syncList) {
+        previewGen++;
+        releasePreviewMedia();
+        if (previewView != null && root != null) root.removeView(previewView);
+        previewView = null;
+        previewImage = null;
+        previewVideo = null;
+        previewTitle = null;
+        previewMeta = null;
+        previewCounter = null;
+        previewSelectBtn = null;
+        previewPrevBtn = null;
+        previewNextBtn = null;
+        previewStatus = null;
+        previewVideoControls = null;
+        previewPlayBtn = null;
+        previewSeek = null;
+        previewTime = null;
+        previewList = new ArrayList<>();
+        previewIndex = -1;
+        if (syncList && mediaListView != null && "media".equals(screen)) {
+            renderMediaList();
+        }
     }
 
     // ----------------------------------------------------------- App picker
