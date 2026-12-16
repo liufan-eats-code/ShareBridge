@@ -43,6 +43,18 @@ public final class AiClientTest {
         eq("https://x.example/v1/chat/completions",
                 AiClient.endpointFor("https://x.example/v1/chat/completions"),
                 "endpoint full path kept");
+        eq("https://api.duduplus.cv/chat/completions",
+                AiClient.endpointFor("https://api.duduplus.cv"),
+                "endpoint bare host");
+        eq("https://susu.kzyun.fun/v1/chat/completions",
+                AiClient.endpointFor("https://susu.kzyun.fun/v1/chat/completions/"),
+                "endpoint full path trailing slash");
+        eq("https://x.example/v1/chat/completions",
+                AiClient.endpointFor("https://x.example/v1/models"),
+                "endpoint models suffix stripped");
+        eq("https://x.example/v1/models",
+                AiClient.modelsEndpointFor("https://x.example/v1/chat/completions"),
+                "models from full chat path");
 
         // Request construction + escaping round-trip through the mini parser.
         AiClient.Config cfg = new AiClient.Config();
@@ -97,6 +109,70 @@ public final class AiClientTest {
         eq("好", AiClient.parseStreamLine(
                 "data:{\"choices\":[{\"message\":{\"content\":\"好\"}}]}"),
                 "sse message fallback");
+        // Reasoning deltas are progress, not content and not an error.
+        AiClient.StreamDelta rd = AiClient.parseStreamDelta(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}");
+        check(rd != null && rd.reasoning && rd.content.isEmpty(),
+                "sse reasoning progress");
+        eq(null, AiClient.parseStreamLine(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}"),
+                "sse reasoning not content");
+        eq("答", AiClient.parseStreamLine(
+                "data: {\"choices\":[{\"delta\":{\"content\":"
+                        + "[{\"type\":\"text\",\"text\":\"答\"}]}}]}"),
+                "sse content array");
+        eq("直", AiClient.parseStreamLine(
+                "data: {\"choices\":[{\"delta\":\"直\"}]}"),
+                "sse delta string");
+        eq(null, AiClient.parseStreamLine(": keep-alive"), "sse comment line");
+        AiClient.StreamDelta ed = AiClient.parseStreamDelta(
+                "data: {\"error\":{\"message\":\"model overloaded\"}}");
+        check(ed != null && ed.error != null
+                && ed.error.contains("overloaded"), "sse error surfaced");
+        eq("组", AiClient.parseReply(
+                "{\"choices\":[{\"message\":{\"content\":"
+                        + "[{\"type\":\"text\",\"text\":\"组\"}]}}]}"),
+                "reply content array");
+        boolean emptyThrew = false;
+        try {
+            AiClient.parseReply("{\"choices\":[{\"message\":{\"content\":\"\","
+                    + "\"reasoning_content\":\"想了很久\"}}]}");
+        } catch (AiClient.AiException e) {
+            emptyThrew = e.getMessage().contains("空回复");
+        }
+        check(emptyThrew, "reasoning-only reply is explicit empty");
+        // Parameter downgrade decisions + request without temperature.
+        check(AiClient.shouldRetryWithoutParams(
+                "Unsupported value: 'temperature' does not support 0.7"),
+                "retry on temperature 400");
+        check(AiClient.shouldRetryWithoutParams("stream is not supported"),
+                "retry on stream 400");
+        check(!AiClient.shouldRetryWithoutParams("model not found"),
+                "no retry on model 400");
+        String noTemp = AiClient.buildRequestJson(cfg, msgs, false, false);
+        check(!noTemp.contains("temperature")
+                && noTemp.contains("\"stream\":false"), "req without temperature");
+
+        // A stream that starts with stray non-SSE text then switches to SSE
+        // must still deliver the reply (regression: the prefix used to swallow
+        // every SSE line and surface as an empty reply).
+        String mixed = "OK\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n"
+                + "data: [DONE]\n";
+        eq("你好", AiClient.readStreamForTest(
+                new java.io.ByteArrayInputStream(mixed.getBytes("UTF-8")), null),
+                "mixed plain prefix then sse");
+        eq("hi", AiClient.readStreamForTest(
+                new java.io.ByteArrayInputStream(
+                        ("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n")
+                                .getBytes("UTF-8")), null),
+                "pure sse unaffected");
+        eq("body", AiClient.readStreamForTest(
+                new java.io.ByteArrayInputStream(
+                        ("{\"choices\":[{\"message\":{\"content\":\"body\"}}]}")
+                                .getBytes("UTF-8")), null),
+                "plain json body unaffected");
 
         // Error text.
         check(AiClient.httpErrorText(401, "{\"error\":{\"message\":\"Incorrect API key\"}}")

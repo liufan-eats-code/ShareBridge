@@ -2440,6 +2440,21 @@ public class MainActivity extends Activity {
         card.addView(Ui.spacer(this, 6));
         final EditText baseBox = aiField(AiClient.DEFAULT_BASE, cfg.baseUrl, false);
         card.addView(baseBox);
+        card.addView(Ui.spacer(this, 4));
+        final TextView endpointHint = Ui.text(this,
+                "实际请求地址：" + cfg.endpoint()
+                        + "（Base URL 填域名、/v1 或完整 chat 地址都可以）",
+                11, Theme.TEXT_MUTE, Theme.body());
+        card.addView(endpointHint);
+        baseBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                endpointHint.setText("实际请求地址："
+                        + AiClient.endpointFor(s.toString())
+                        + "（Base URL 填域名、/v1 或完整 chat 地址都可以）");
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
         card.addView(Ui.spacer(this, 10));
         card.addView(Ui.label(this, "API Key"));
         card.addView(Ui.spacer(this, 6));
@@ -2490,8 +2505,11 @@ public class MainActivity extends Activity {
                             showModelPicker(models, modelBox, baseBox, keyBox,
                                     tempBox, cfg, status);
                         });
-                    } catch (AiClient.AiException e) {
-                        final String msg = AiClient.sanitizeForAi(e.getMessage(), 300);
+                    } catch (Throwable e) {
+                        final String msg = AiClient.sanitizeForAi(
+                                e.getMessage() == null
+                                        ? e.getClass().getSimpleName()
+                                        : e.getMessage(), 300);
                         ui.post(() -> {
                             fetchModels.setEnabled(true);
                             fetchModels.setAlpha(1f);
@@ -2537,21 +2555,43 @@ public class MainActivity extends Activity {
                 status.setTextColor(Theme.AMBER);
                 return;
             }
-            status.setText("正在测试…");
+            status.setText("正在测试（真发一条最小对话）…");
             status.setTextColor(Theme.TEXT_DIM);
+            final long testStart = System.currentTimeMillis();
+            AppLog.i("ai", "AI 连接测试开始 model=" + next.model
+                    + " endpoint=" + next.endpoint());
             new Thread(new Runnable() {
                 @Override public void run() {
                     try {
                         List<AiClient.Msg> msgs = new ArrayList<>();
                         msgs.add(new AiClient.Msg("user", "回复 OK"));
                         String reply = AiClient.chat(next, msgs, null);
+                        long elapsed = System.currentTimeMillis() - testStart;
+                        if (reply == null || reply.trim().isEmpty()) {
+                            AppLog.w("ai", "AI 连接测试空回复 elapsedMs=" + elapsed);
+                            ui.post(() -> {
+                                status.setText("连接失败：接口返回空回复（"
+                                        + elapsed / 1000 + " 秒），换个模型或检查接口。");
+                                status.setTextColor(Theme.RED);
+                            });
+                            return;
+                        }
+                        AppLog.i("ai", "AI 连接测试成功 elapsedMs=" + elapsed
+                                + " replyChars=" + reply.length());
                         ui.post(() -> {
-                            status.setText("连接成功，模型回复：" + AiClient.truncate(reply.trim(), 60));
+                            status.setText("连接成功（" + elapsed / 1000
+                                    + " 秒），模型回复："
+                                    + AiClient.truncate(reply.trim(), 60));
                             status.setTextColor(Theme.GREEN);
                         });
-                    } catch (AiClient.AiException e) {
+                    } catch (Throwable e) {
+                        long elapsed = System.currentTimeMillis() - testStart;
+                        String msg = e.getMessage() == null
+                                ? e.getClass().getSimpleName() : e.getMessage();
+                        AppLog.w("ai", "AI 连接测试失败 elapsedMs=" + elapsed
+                                + " error=" + AiClient.sanitizeForAi(msg, 300));
                         ui.post(() -> {
-                            status.setText("连接失败：" + e.getMessage());
+                            status.setText("连接失败：" + msg);
                             status.setTextColor(Theme.RED);
                         });
                     }

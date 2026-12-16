@@ -102,6 +102,7 @@ A floating ball (draggable, edge-snapping, can be turned off in Settings)
 opens a compact chat window on every screen. It talks to an
 **OpenAI-compatible** `/chat/completions` endpoint that you configure in
 Settings → AI 助手 (Base URL, API key, model, temperature; streaming replies
+- Base URL 填域名（如 `https://api.example.com`）、带 `/v1` 的地址或完整 `…/v1/chat/completions` 都可以，App 会自动拼出实际请求地址并在设置里预览；连接测试会真发一条最小对话验证回复。
 when the provider supports them, connection test included). The 拉取模型
 button next to the model field fetches `GET {base}/models` from your endpoint
 and lets you search and tap a model instead of typing its name; manual entry

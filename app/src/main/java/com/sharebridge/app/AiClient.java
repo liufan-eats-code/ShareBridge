@@ -67,6 +67,10 @@ public final class AiClient {
         String b = baseUrl == null ? "" : baseUrl.trim();
         while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
         if (b.endsWith("/chat/completions")) return b;
+        if (b.endsWith("/models")) {
+            b = b.substring(0, b.length() - "/models".length());
+            while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        }
         return b + "/chat/completions";
     }
 
@@ -226,9 +230,16 @@ public final class AiClient {
     // ------------------------------------------------------------- requests
 
     public static String buildRequestJson(Config cfg, List<Msg> messages, boolean stream) {
+        return buildRequestJson(cfg, messages, stream, true);
+    }
+
+    public static String buildRequestJson(Config cfg, List<Msg> messages,
+                                          boolean stream, boolean includeTemperature) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"model\":").append(jsonString(cfg.model.trim()));
-        sb.append(",\"temperature\":").append(formatTemp(cfg.temperature));
+        if (includeTemperature) {
+            sb.append(",\"temperature\":").append(formatTemp(cfg.temperature));
+        }
         sb.append(",\"stream\":").append(stream);
         sb.append(",\"messages\":[");
         for (int i = 0; i < messages.size(); i++) {
@@ -279,7 +290,51 @@ public final class AiClient {
      * honours streaming, deltas are reported as they arrive; a server that
      * answers with a plain JSON body instead is handled transparently.
      */
+    /**
+     * Sends the conversation and returns the full reply text. Retry ladder for
+     * picky gateways/reasoning models: stream+temperature, then (on a 400
+     * naming an optional parameter, or a stream that yields no content)
+     * stream without temperature, then a plain non-streamed request.
+     */
     public static String chat(Config cfg, List<Msg> messages, DeltaListener listener)
+            throws AiException {
+        AiException last = null;
+        boolean[][] attempts = {{true, true}, {true, false}, {false, false}};
+        for (int i = 0; i < attempts.length; i++) {
+            boolean stream = attempts[i][0];
+            boolean temp = attempts[i][1];
+            try {
+                String reply = chatOnce(cfg, messages, listener, stream, temp);
+                if (reply != null && !reply.trim().isEmpty()) return reply;
+                last = new AiException("接口返回了空回复（模型可能只输出了推理内容，"
+                        + "或该网关的流式格式不兼容）", 0);
+                // Empty content: fall through to the next, plainer attempt.
+            } catch (AiException e) {
+                last = e;
+                boolean retryable = (e.httpCode == 400
+                        && shouldRetryWithoutParams(e.getMessage()))
+                        || (stream && e.httpCode == 0
+                            && e.getMessage() != null
+                            && e.getMessage().contains("空回复"));
+                if (!retryable || i == attempts.length - 1) throw e;
+            }
+        }
+        throw last != null ? last : new AiException("接口返回了空回复", 0);
+    }
+
+    /** True when a 400 blames an optional parameter we can simply drop. */
+    public static boolean shouldRetryWithoutParams(String errorText) {
+        if (errorText == null) return false;
+        String t = errorText.toLowerCase(java.util.Locale.ROOT);
+        return t.contains("temperature") || t.contains("stream")
+                || t.contains("max_tokens") || t.contains("unsupported")
+                || t.contains("not supported") || t.contains("invalid parameter")
+                || t.contains("unrecognized") || t.contains("unknown parameter");
+    }
+
+    private static String chatOnce(Config cfg, List<Msg> messages,
+                                   DeltaListener listener,
+                                   boolean stream, boolean includeTemperature)
             throws AiException {
         HttpURLConnection conn = null;
         try {
@@ -287,12 +342,15 @@ public final class AiClient {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(15000);
-            conn.setReadTimeout(120000);
+            conn.setReadTimeout(90000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "text/event-stream, application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + cfg.apiKey.trim());
-            byte[] body = buildRequestJson(cfg, messages, true)
+            String key = cfg.apiKey == null ? "" : cfg.apiKey.trim();
+            if (!key.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + key);
+            }
+            byte[] body = buildRequestJson(cfg, messages, stream, includeTemperature)
                     .getBytes(StandardCharsets.UTF_8);
             OutputStream out = conn.getOutputStream();
             out.write(body);
@@ -303,10 +361,9 @@ public final class AiClient {
                 String err = readAll(conn.getErrorStream(), 8192);
                 throw new AiException(httpErrorText(code, err), code);
             }
-            String type = conn.getContentType();
             InputStream in = conn.getInputStream();
-            if (type != null && type.contains("text/event-stream")) {
-                return readStream(in, listener);
+            if (stream) {
+                return readStreamOrJson(in, listener);
             }
             String text = readAll(in, 2 * 1024 * 1024);
             String reply = parseReply(text);
@@ -360,21 +417,134 @@ public final class AiClient {
         return truncate(body.trim(), 300);
     }
 
-    private static String readStream(InputStream in, DeltaListener listener)
+    /**
+     * Reads a streamed response line by line. Some gateways ignore
+     * stream=true and answer with one JSON body, and reasoning models emit
+     * reasoning_content deltas long before any content; both are handled:
+     * a first non-SSE line switches to whole-body JSON parsing, and
+     * reasoning deltas are reported as progress (empty chunk) so the UI can
+     * show the model is thinking instead of hanging silently.
+     */
+    private static String readStreamOrJson(InputStream in, DeltaListener listener)
             throws IOException, AiException {
         StringBuilder full = new StringBuilder();
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(in, StandardCharsets.UTF_8));
         String line;
+        boolean sawSse = false;
+        StringBuilder plain = new StringBuilder();
         while ((line = reader.readLine()) != null) {
-            String delta = parseStreamLine(line);
-            if (delta == null) continue;
-            if (!delta.isEmpty()) {
-                full.append(delta);
-                if (listener != null) listener.onDelta(delta);
+            String t = line.trim();
+            if (!sawSse && !t.isEmpty() && !t.startsWith("data:")
+                    && !t.startsWith(":") && !t.startsWith("event:")
+                    && !t.startsWith("id:") && !t.startsWith("retry:")) {
+                plain.append(line).append('\n');
+                continue;
+            }
+            if (t.startsWith("data:")) {
+                // A gateway that emits leading non-SSE text and then switches
+                // to SSE: the stray prefix is not a JSON body, so drop it and
+                // keep parsing, otherwise every SSE line below is discarded
+                // and the reply comes back empty.
+                sawSse = true;
+                plain.setLength(0);
+            }
+            if (plain.length() > 0) continue;
+            StreamDelta d = parseStreamDelta(line);
+            if (d == null) continue;
+            if (d.error != null) throw new AiException(d.error, 0);
+            if (d.reasoning && listener != null) listener.onDelta("");
+            if (!d.content.isEmpty()) {
+                full.append(d.content);
+                if (listener != null) listener.onDelta(d.content);
             }
         }
+        if (!sawSse && plain.length() > 0) {
+            String reply = parseReply(plain.toString());
+            if (listener != null && !reply.isEmpty()) listener.onDelta(reply);
+            return reply;
+        }
         return full.toString();
+    }
+
+    /** Host-test hook for the stream reader; same path the app uses. */
+    public static String readStreamForTest(InputStream in, DeltaListener listener)
+            throws IOException, AiException {
+        return readStreamOrJson(in, listener);
+    }
+
+    /** Parsed SSE delta: content text, reasoning-only flag, or an error. */
+    public static final class StreamDelta {
+        public String content = "";
+        public boolean reasoning;
+        public String error;
+    }
+
+    public static StreamDelta parseStreamDelta(String line) {
+        if (line == null) return null;
+        String s = line.trim();
+        if (s.isEmpty() || s.startsWith(":") || s.startsWith("event:")
+                || s.startsWith("id:") || s.startsWith("retry:")) {
+            return null;
+        }
+        if (!s.startsWith("data:")) return null;
+        s = s.substring(5).trim();
+        if (s.isEmpty() || "[DONE]".equals(s)) return null;
+        StreamDelta out = new StreamDelta();
+        try {
+            Object root = Json.parse(s);
+            Object err = dig(root, "error");
+            if (err != null) {
+                String msg = extractErrorMessage(s);
+                out.error = msg.isEmpty() ? "接口返回错误" : msg;
+                return out;
+            }
+            Object choices = dig(root, "choices");
+            if (!(choices instanceof List) || ((List<?>) choices).isEmpty()) return null;
+            Object first = ((List<?>) choices).get(0);
+            Object delta = dig(first, "delta");
+            if (delta instanceof String) {
+                out.content = (String) delta;
+                return out;
+            }
+            String content = contentText(dig(delta, "content"));
+            if (content == null) {
+                Object message = dig(first, "message");
+                content = contentText(dig(message, "content"));
+            }
+            if (content == null) content = contentText(dig(first, "text"));
+            if (content != null) {
+                out.content = content;
+                return out;
+            }
+            Object reasoning = dig(delta, "reasoning_content");
+            if (reasoning == null) reasoning = dig(delta, "reasoning");
+            if (reasoning instanceof String && !((String) reasoning).isEmpty()) {
+                out.reasoning = true;
+                return out;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** content may be a string or an array of {type:"text",text:"..."} parts. */
+    public static String contentText(Object content) {
+        if (content instanceof String) return (String) content;
+        if (content instanceof List) {
+            StringBuilder sb = new StringBuilder();
+            for (Object part : (List<?>) content) {
+                if (part instanceof String) {
+                    sb.append((String) part);
+                } else if (part instanceof Map) {
+                    Object text = ((Map<?, ?>) part).get("text");
+                    if (text instanceof String) sb.append((String) text);
+                }
+            }
+            return sb.length() == 0 ? null : sb.toString();
+        }
+        return null;
     }
 
     /**
@@ -382,26 +552,9 @@ public final class AiClient {
      * (blank lines, comments, [DONE], role-only first chunks).
      */
     public static String parseStreamLine(String line) {
-        if (line == null) return null;
-        String s = line.trim();
-        if (!s.startsWith("data:")) return null;
-        s = s.substring(5).trim();
-        if (s.isEmpty() || "[DONE]".equals(s)) return null;
-        try {
-            Object root = Json.parse(s);
-            Object choices = dig(root, "choices");
-            if (!(choices instanceof List) || ((List<?>) choices).isEmpty()) return null;
-            Object first = ((List<?>) choices).get(0);
-            Object delta = dig(first, "delta");
-            Object content = dig(delta, "content");
-            if (content instanceof String) return (String) content;
-            // Some compatible servers stream message.content instead.
-            Object message = dig(first, "message");
-            Object mc = dig(message, "content");
-            return mc instanceof String ? (String) mc : null;
-        } catch (Exception e) {
-            return null;
-        }
+        StreamDelta d = parseStreamDelta(line);
+        if (d == null || d.error != null || d.content.isEmpty()) return null;
+        return d.content;
     }
 
     /** Non-streamed chat/completions body -> assistant text. */
@@ -419,10 +572,15 @@ public final class AiClient {
         if (choices instanceof List && !((List<?>) choices).isEmpty()) {
             Object first = ((List<?>) choices).get(0);
             Object message = dig(first, "message");
-            Object content = dig(message, "content");
-            if (content instanceof String) return (String) content;
-            Object text = dig(first, "text");
-            if (text instanceof String) return (String) text;
+            String content = contentText(dig(message, "content"));
+            if (content != null && !content.isEmpty()) return content;
+            String text = contentText(dig(first, "text"));
+            if (text != null && !text.isEmpty()) return text;
+            Object reasoning = dig(message, "reasoning_content");
+            if (reasoning instanceof String && !((String) reasoning).trim().isEmpty()) {
+                throw new AiException("接口返回了空回复（模型只输出了推理内容，"
+                        + "可换个模型或重试）", 0);
+            }
         }
         String err = extractErrorMessage(body);
         throw new AiException(err.isEmpty() ? "接口返回中没有回复内容" : err, 0);

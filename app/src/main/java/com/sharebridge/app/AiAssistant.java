@@ -553,9 +553,26 @@ public final class AiAssistant {
 
         lastRetry = () -> ask(displayText, prompt, onReply);
         final StringBuilder streamed = new StringBuilder();
+        final AiClient.Config cfg = host.aiConfig();
+        final long startedAt = System.currentTimeMillis();
+        AppLog.i("ai", "AI 请求开始 model=" + cfg.model
+                + " host=" + hostOf(cfg.baseUrl)
+                + " endpoint=" + cfg.endpoint());
+        // Elapsed ticker: a slow reasoning model must not look like a hang.
+        final Runnable[] ticker = new Runnable[1];
+        ticker[0] = () -> {
+            if (!busy) return;
+            if (streamed.length() == 0) {
+                long sec = (System.currentTimeMillis() - startedAt) / 1000;
+                bubble.setText("思考中…（已等待 " + sec + " 秒）");
+            }
+            ui.postDelayed(ticker[0], 1000);
+        };
+        ui.postDelayed(ticker[0], 1000);
         new Thread(() -> {
             try {
-                String reply = AiClient.chat(host.aiConfig(), messages, chunk -> {
+                String reply = AiClient.chat(cfg, messages, chunk -> {
+                    if (chunk.isEmpty()) return; // reasoning progress tick
                     streamed.append(chunk);
                     final String snapshot = streamed.toString();
                     ui.post(() -> {
@@ -563,6 +580,10 @@ public final class AiAssistant {
                         scrollToBottom();
                     });
                 });
+                long elapsed = System.currentTimeMillis() - startedAt;
+                AppLog.i("ai", "AI 请求成功 model=" + cfg.model
+                        + " elapsedMs=" + elapsed
+                        + " replyChars=" + reply.length());
                 ui.post(() -> {
                     setBusy(false);
                     bubble.setText(reply.isEmpty() ? "（空回复）" : reply);
@@ -572,11 +593,18 @@ public final class AiAssistant {
                     if (onReply != null) onReply.accept(reply);
                     scrollToBottom();
                 });
-            } catch (AiClient.AiException e) {
-                AppLog.w("ai", "AI 请求失败 code=" + e.httpCode);
+            } catch (Throwable e) {
+                long elapsed = System.currentTimeMillis() - startedAt;
+                int code = e instanceof AiClient.AiException
+                        ? ((AiClient.AiException) e).httpCode : 0;
+                String msg = e.getMessage() == null
+                        ? e.getClass().getSimpleName() : e.getMessage();
+                AppLog.w("ai", "AI 请求失败 code=" + code
+                        + " elapsedMs=" + elapsed + " error="
+                        + AiClient.sanitizeForAi(msg, 300));
                 ui.post(() -> {
                     setBusy(false);
-                    bubble.setText("请求失败：" + e.getMessage());
+                    bubble.setText("请求失败：" + msg);
                     bubble.setTextColor(Theme.RED);
                     final Runnable retry = lastRetry;
                     addActionRow("重试", v -> { if (retry != null && !busy) retry.run(); });
