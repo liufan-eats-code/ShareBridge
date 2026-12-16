@@ -32,9 +32,7 @@ jobs:
           ls "$ANDROID_HOME/build-tools" | head
 
       - name: Host tests
-        env:
-          SDK: ${{ env.ANDROID_HOME }}
-        run: sh tools/run-host-tests.sh
+        run: SDK="$ANDROID_HOME" sh tools/run-host-tests.sh
 
       # Optional: set the RELEASE_KEYSTORE_BASE64 / KS_PASS / KEY_PASS /
       # KEY_ALIAS repository secrets to sign CI builds with the real release
@@ -50,11 +48,11 @@ jobs:
 
       - name: Build APK
         env:
-          SDK: ${{ env.ANDROID_HOME }}
           KS_PASS: ${{ secrets.KS_PASS }}
           KEY_PASS: ${{ secrets.KEY_PASS }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
+          export SDK="$ANDROID_HOME"
           export KS_PASS="${KS_PASS:-sharebridge}"
           export KEY_PASS="${KEY_PASS:-$KS_PASS}"
           export KEY_ALIAS="${KEY_ALIAS:-sb}"
