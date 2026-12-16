@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     private boolean selfTestRunning = false;
     private static final int REQ_PICK = 41;
     private static final int REQ_PICK_FOLDER = 44;
+    private static final int REQ_EXPORT_LOG = 46;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -224,6 +225,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        AppLog.init(this);
         Window w = getWindow();
         w.setStatusBarColor(Theme.BG);
         w.setNavigationBarColor(Theme.BG);
@@ -344,6 +346,7 @@ public class MainActivity extends Activity {
         // Close both ADB pools so no channel from the old source is reused.
         if (adbPrivShell != null) adbPrivShell.close();
         if (shizukuPrivShell != null) shizukuPrivShell.close();
+        AppLog.i("priv", "ADB 来源切换为 " + source.label);
         toast("ADB 来源：" + source.label);
     }
 
@@ -354,6 +357,10 @@ public class MainActivity extends Activity {
                         @Override public void onRequestPermissionResult(
                                 int requestCode, int grantResult) {
                             if (requestCode != ShizukuShellManager.REQUEST_CODE) return;
+                            AppLog.i("shizuku", "授权结果："
+                                    + (grantResult == PackageManager.PERMISSION_GRANTED
+                                            ? "已授权 · " + shizukuManager().describe()
+                                            : "被拒绝"));
                             ui.post(new Runnable() {
                                 @Override public void run() {
                                     toast(grantResult
@@ -369,6 +376,8 @@ public class MainActivity extends Activity {
             shizukuBinderListener =
                     new rikka.shizuku.Shizuku.OnBinderReceivedListener() {
                         @Override public void onBinderReceived() {
+                            AppLog.i("shizuku", "Shizuku 服务已连接 · "
+                                    + shizukuManager().describe());
                             ui.post(new Runnable() {
                                 @Override public void run() {
                                     if (adbSource == AdbSource.SHIZUKU) refreshScreen();
@@ -380,6 +389,7 @@ public class MainActivity extends Activity {
             shizukuBinderDeadListener =
                     new rikka.shizuku.Shizuku.OnBinderDeadListener() {
                         @Override public void onBinderDead() {
+                            AppLog.w("shizuku", "Shizuku 服务断开");
                             if (shizukuPrivShell != null) shizukuPrivShell.close();
                             ui.post(new Runnable() {
                                 @Override public void run() {
@@ -780,6 +790,8 @@ public class MainActivity extends Activity {
                     recvMode = mode;
                     prefs.edit().putString("recv_privilege", mode.prefValue).apply();
                 }
+                AppLog.i("priv", (forSend ? "发送" : "接收") + "权限切换为 "
+                        + label);
                 if (refresh != null) refresh.run();
             }
         });
@@ -820,6 +832,8 @@ public class MainActivity extends Activity {
                     recvTransport = mode;
                     prefs.edit().putString("recv_transport", mode.prefValue).apply();
                 }
+                AppLog.i("direct", (forSend ? "发送" : "接收") + "方式切换为 "
+                        + label);
                 if (refresh != null) refresh.run();
             }
         });
@@ -1068,6 +1082,9 @@ public class MainActivity extends Activity {
         DirectHotspot.P2pJoin p2p = directP2pJoin;
         directP2pJoin = null;
         boolean wasBound = directBound;
+        if (wasBound || directP2pJoin != null) {
+            AppLog.i("direct", "离开 Direct 热点/组");
+        }
         directBound = false;
         directGateway = null;
         directJoinedSsid = null;
@@ -1799,6 +1816,14 @@ public class MainActivity extends Activity {
         v.addView(rootCard());
 
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, "日志", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, "记录传输、配对、权限与热点的关键事件（不含配对码、令牌与热点密码），出问题时导出发给开发者排查。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(logCard());
+
+        v.addView(Ui.spacer(this, 26));
         LinearLayout about = Ui.card(this);
         about.addView(Ui.label(this, "关于"));
         about.addView(Ui.spacer(this, 8));
@@ -1808,6 +1833,198 @@ public class MainActivity extends Activity {
         v.addView(about);
 
         swap(v);
+    }
+
+    // ------------------------------------------------------------------ logs
+
+    private View logCard() {
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, "运行日志", 15, Theme.TEXT, Theme.display()));
+        card.addView(Ui.spacer(this, 6));
+        card.addView(Ui.mono(this,
+                "当前大小 " + Fmt.bytes(AppLog.totalBytes())
+                        + "（上限约 1 MB，自动轮转）",
+                11, Theme.TEXT_DIM));
+        card.addView(Ui.spacer(this, 12));
+        LinearLayout row1 = Ui.row(this);
+        TextView view = Ui.ghost(this, "查看日志");
+        view.setOnClickListener(x -> showLog());
+        row1.addView(view, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row1.addView(Ui.hspacer(this, 10));
+        TextView export = Ui.ghost(this, "导出日志");
+        export.setOnClickListener(x -> startExportLog());
+        row1.addView(export, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row1);
+        card.addView(Ui.spacer(this, 10));
+        LinearLayout row2 = Ui.row(this);
+        TextView share = Ui.ghost(this, "分享日志");
+        share.setOnClickListener(x -> shareLog());
+        row2.addView(share, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row2.addView(Ui.hspacer(this, 10));
+        TextView clear = Ui.ghost(this, "清空日志");
+        clear.setOnClickListener(x -> confirmClearLog(this::showSettings));
+        row2.addView(clear, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row2);
+        return card;
+    }
+
+    private void showLog() {
+        screen = "log";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("日志", this::showSettings));
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.eyebrow(this, "LOG"));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "最近日志", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this,
+                "大小 " + Fmt.bytes(AppLog.totalBytes())
+                        + " · 最新在最下方 · 长按可选中复制",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+
+        LinearLayout btns = Ui.row(this);
+        TextView refresh = Ui.ghost(this, "刷新");
+        refresh.setOnClickListener(x -> showLog());
+        btns.addView(refresh, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btns.addView(Ui.hspacer(this, 10));
+        TextView export = Ui.ghost(this, "导出");
+        export.setOnClickListener(x -> startExportLog());
+        btns.addView(export, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btns.addView(Ui.hspacer(this, 10));
+        TextView share = Ui.ghost(this, "分享");
+        share.setOnClickListener(x -> shareLog());
+        btns.addView(share, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        btns.addView(Ui.hspacer(this, 10));
+        TextView clear = Ui.ghost(this, "清空");
+        clear.setOnClickListener(x -> confirmClearLog(this::showLog));
+        btns.addView(clear, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        v.addView(btns);
+        v.addView(Ui.spacer(this, 16));
+
+        LinearLayout card = Ui.card(this);
+        String text = AppLog.readRecent(200_000);
+        TextView body = Ui.mono(this,
+                text.isEmpty() ? "（暂无日志）" : text, 10, Theme.TEXT_DIM);
+        body.setTextIsSelectable(true);
+        card.addView(body);
+        v.addView(card);
+        swap(v);
+        // Land on the newest lines.
+        if (scroller != null) {
+            scroller.post(new Runnable() {
+                @Override public void run() {
+                    scroller.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
+    }
+
+    private void confirmClearLog(final Runnable after) {
+        new AlertDialog.Builder(this)
+                .setTitle("清空日志")
+                .setMessage("将删除全部运行日志，无法恢复。")
+                .setPositiveButton("清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        AppLog.clear();
+                        toast("日志已清空");
+                        if (after != null) after.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** SAF create-document flow; the write happens in onActivityResult. */
+    private void startExportLog() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TITLE,
+                AppLog.exportFileName(System.currentTimeMillis()));
+        try {
+            startActivityForResult(i, REQ_EXPORT_LOG);
+        } catch (Exception e) {
+            toast("无法打开保存位置选择：" + e.getMessage());
+            AppLog.e("app", "导出日志失败（无法打开 SAF）: " + e.getMessage());
+        }
+    }
+
+    private void exportLogTo(final Uri uri) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String text = AppLog.exportHeader(MainActivity.this)
+                        + AppLog.readRecent(Integer.MAX_VALUE);
+                try {
+                    OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+                    if (out == null) throw new java.io.IOException("无法打开目标文件");
+                    try {
+                        out.write(text.getBytes("UTF-8"));
+                        out.flush();
+                    } finally {
+                        out.close();
+                    }
+                    AppLog.i("app", "日志已导出（" + Fmt.bytes(text.length()) + "）");
+                    ui.post(new Runnable() {
+                        @Override public void run() { toast("日志已导出"); }
+                    });
+                } catch (final Exception e) {
+                    AppLog.e("app", "导出日志失败: " + e.getMessage());
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("导出日志失败：" + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "log-export").start();
+    }
+
+    /** Writes the merged log into cache and shares it via LogFileProvider. */
+    private void shareLog() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String name = AppLog.exportFileName(System.currentTimeMillis());
+                    File f = new File(LogFileProvider.shareDir(MainActivity.this), name);
+                    AppLog.writeUtf8(f, AppLog.exportHeader(MainActivity.this)
+                            + AppLog.readRecent(Integer.MAX_VALUE));
+                    final Uri uri = LogFileProvider.uriFor(name);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            Intent i = new Intent(Intent.ACTION_SEND);
+                            i.setType("text/plain");
+                            i.putExtra(Intent.EXTRA_STREAM, uri);
+                            i.putExtra(Intent.EXTRA_SUBJECT, "ShareBridge 日志");
+                            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            try {
+                                startActivity(Intent.createChooser(i, "分享日志"));
+                                AppLog.i("app", "日志已发起分享");
+                            } catch (Exception e) {
+                                toast("没有可用的分享应用：" + e.getMessage());
+                                AppLog.e("app", "分享日志失败: " + e.getMessage());
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    AppLog.e("app", "分享日志失败: " + e.getMessage());
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("分享日志失败：" + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "log-share").start();
     }
 
     private String rootStateText() {
@@ -3094,6 +3311,12 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_EXPORT_LOG) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                exportLogTo(data.getData());
+            }
+            return;
+        }
         if ((req == REQ_SAVE_GLOBAL || req == REQ_SAVE_ONCE) && res == RESULT_OK && data != null) {
             applyPickedFolder(req, data);
             return;
@@ -3619,6 +3842,8 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 directBound = true;
                 directJoinedSsid = ssid;
+                AppLog.i("direct", "已加入" + (viaP2p ? " Wi-Fi Direct 组" : "热点")
+                        + (gatewayGuess == null ? "" : " · 发送端 " + gatewayGuess));
                 directGateway = gatewayGuess;
                 setDirectRecvStatus(
                         "已连接" + (viaP2p ? " Wi-Fi Direct 组 " : "热点 ")
@@ -3668,6 +3893,8 @@ public class MainActivity extends Activity {
 
                             @Override public void onJoinFailed(
                                     final String message) {
+                                AppLog.w("direct", "Wi-Fi Direct 加入失败，回退热点方式: "
+                                        + message);
                                 ui.post(new Runnable() {
                                     @Override public void run() {
                                         setDirectRecvStatus(
@@ -3901,6 +4128,9 @@ public class MainActivity extends Activity {
                                 levelFor(mode), progress);
                     }
                 }
+                AppLog.i("app", "应用安装与数据放置结束 · 模式 " + mode
+                        + " · " + (result.allOk ? "全部成功" : "有未完成项")
+                        + (result.keepStaging ? " · 数据包已保留" : ""));
                 ui.post(new Runnable() {
                     @Override public void run() {
                         String msg = baseMsg + "\n" + result.text();

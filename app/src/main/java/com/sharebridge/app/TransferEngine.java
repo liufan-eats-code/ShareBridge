@@ -358,6 +358,8 @@ public final class TransferEngine {
                 ss.socket().bind(new InetSocketAddress(port), 64);
                 server = ss;
                 stats.reset();
+                AppLog.i("share", "开始分享 · " + items.size() + " 个文件 · "
+                        + Fmt.bytes(total()) + " · 端口 " + port);
                 listener.onState("waiting", "已就绪 · 端口 " + port);
                 Thread beacon = new Thread(new Runnable() {
                     @Override public void run() { broadcastLoop(); }
@@ -382,6 +384,7 @@ public final class TransferEngine {
                     t.start();
                 }
             } catch (IOException e) {
+                AppLog.e("share", "监听失败: " + e.getMessage());
                 if (!cancelled.get()) listener.onFinished(false, "监听失败: " + e.getMessage());
             } finally {
                 closeQuietly(ss);
@@ -516,10 +519,15 @@ public final class TransferEngine {
                 }
                 if (manual != null && !manual.isEmpty() && !"-".equals(manual)
                         && code != null && !code.isEmpty() && !code.equals(manual)) {
+                    int wrong;
                     synchronized (approvalLock) {
                         wrongCodeCount++;
                         if (wrongCodeCount >= 5) codeLocked = true;
+                        wrong = wrongCodeCount;
                     }
+                    AppLog.w("pair", "手动配对码错误（第 " + wrong + " 次）· "
+                            + peerName + "（" + ip + "）"
+                            + (wrong >= 5 ? " · 本次分享已锁定" : ""));
                     ch.send("ERR bad-code");
                     return;
                 }
@@ -536,6 +544,7 @@ public final class TransferEngine {
                         pendingLatch = latch;
                         pendingDecision = false;
                     }
+                    AppLog.i("pair", "收到连接请求 · " + peerName + "（" + ip + "）");
                     listener.onState("peer-request", peerName + "|" + ip);
                     boolean decided;
                     try {
@@ -553,12 +562,15 @@ public final class TransferEngine {
                         }
                     }
                     if (!ok) {
+                        AppLog.w("pair", "已拒绝连接请求 · " + peerName
+                                + (decided ? "" : "（等待批准超时）"));
                         ch.send("ERR rejected");
                         listener.onState("waiting", "已拒绝 " + peerName + " 的连接请求");
                         return;
                     }
                 }
 
+                AppLog.i("pair", "已批准连接 · " + peerName + "（" + ip + "）");
                 ch.sendRaw(MAGIC + "sender|" + Fmt.escape(deviceName) + "|" + nonce + "\n");
                 // The manifest must carry final hashes; wait for the background
                 // digester, which for a game-sized file can take a while. No
@@ -579,9 +591,11 @@ public final class TransferEngine {
                 String reply = ch.readRequired();
                 if (reply.startsWith("ACCEPT")) {
                     accepted = true;
+                    AppLog.i("share", "接收端已确认，开始发送");
                     String where = reply.length() > 7 ? Fmt.unescape(reply.substring(7)) : "";
                     listener.onState("sending", "接收端已确认" + (where.isEmpty() ? "" : " · " + where));
                 } else {
+                    AppLog.w("share", "接收端拒绝了本次传输");
                     listener.onFinished(false, "接收端拒绝了本次传输");
                     serving = false;
                     return;
@@ -603,17 +617,25 @@ public final class TransferEngine {
                             failures++;
                         } else if (line.startsWith("FINISH")) {
                             if (failures == 0) {
+                                AppLog.i("share", "发送完成 · " + items.size()
+                                        + " 个文件 · " + Fmt.bytes(total())
+                                        + " · 平均 " + Fmt.speed(stats.speed));
                                 listener.onFinished(true, "全部文件已送达并通过校验");
                             } else {
+                                AppLog.e("share", "发送完成但 " + failures
+                                        + " 个文件传输或校验失败");
                                 listener.onFinished(false, failures + " 个文件传输或校验失败");
                             }
                             serving = false;
                             return;
                         } else if (line.startsWith("ERROR ")) {
+                            AppLog.e("share", "接收端报告失败: "
+                                    + Fmt.unescape(line.substring(6)));
                             listener.onFinished(false, Fmt.unescape(line.substring(6)));
                             serving = false;
                             return;
                         } else if (line.startsWith("ABORT")) {
+                            AppLog.w("share", "接收端中断了传输");
                             listener.onFinished(false, "接收端中断了传输");
                             serving = false;
                             return;
@@ -803,9 +825,19 @@ public final class TransferEngine {
             return t;
         }
 
-        public void accept() { accepted.set(true); consent.countDown(); }
-        public void reject() { accepted.set(false); consent.countDown(); }
-        public void cancel() { cancelled.set(true); consent.countDown(); }
+        public void accept() {
+            AppLog.i("recv", "用户确认接收 · " + items.size() + " 个文件 · "
+                    + Fmt.bytes(total()));
+            accepted.set(true); consent.countDown();
+        }
+        public void reject() {
+            AppLog.w("recv", "用户拒绝接收");
+            accepted.set(false); consent.countDown();
+        }
+        public void cancel() {
+            AppLog.w("recv", "用户取消接收");
+            cancelled.set(true); consent.countDown();
+        }
 
         @Override public void run() {
             LineChannel ctl = null;
@@ -880,9 +912,13 @@ public final class TransferEngine {
                 if (!"END".equals(ctl.readRequired())) throw new IOException("清单未正常结束");
                 manifestReady = true;
                 listener.onItems(items);
+                AppLog.i("recv", "收到分享清单 · " + senderName + " · "
+                        + items.size() + " 个文件 · " + Fmt.bytes(totalBytes)
+                        + (dirs.isEmpty() ? "" : " · " + dirs.size() + " 个空目录"));
                 listener.onState("confirm", "已收到 " + senderName + " 的分享请求");
                 stats.reset();
                 if (!consent.await(120, TimeUnit.SECONDS) || !accepted.get()) {
+                    AppLog.w("recv", "未确认接收（拒绝或等待超时）");
                     try { ctl.send("REJECT"); } catch (IOException ignored) { }
                     listener.onFinished(false, "已拒绝或等待超时");
                     return;
@@ -896,6 +932,7 @@ public final class TransferEngine {
                 pullAll(ctl);
                 double secs = (System.nanoTime() - t0) / 1e9;
                 if (cancelled.get()) {
+                    AppLog.w("recv", "接收已取消");
                     try { ctl.send("ABORT"); } catch (IOException ignored) { }
                     listener.onFinished(false, "已取消，未完成的分片保留为 .part");
                     return;
@@ -914,13 +951,16 @@ public final class TransferEngine {
                     long tot = total();
                     String msg = "完成 · " + items.size() + " 个文件 · " + Fmt.bytes(tot)
                             + (secs > 0.3 ? " · 平均 " + Fmt.speed(tot / secs) : "");
+                    AppLog.i("recv", "接收完成 · " + msg);
                     listener.onFinished(true, msg);
                 } else {
+                    AppLog.e("recv", "部分文件校验失败: " + bad);
                     ctl.send("ERROR " + Fmt.escape("部分文件校验失败: " + bad));
                     listener.onFinished(false, "部分文件校验失败: " + bad);
                 }
             } catch (Exception e) {
                 failure = e.getMessage();
+                AppLog.e("recv", "接收失败: " + e.getMessage());
                 if (!cancelled.get()) listener.onFinished(false, "接收失败: " + e.getMessage());
             } finally {
                 if (ctl != null) ctl.close();

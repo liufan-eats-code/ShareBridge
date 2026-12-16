@@ -88,6 +88,7 @@ public final class RootShell {
             r = execRaw("id", 30, DEFAULT_CAP);
         } catch (NoSuException e) {
             cached = State.NO_SU;
+            AppLog.w("root", "Root 探测：未检测到 su");
             return cached;
         }
         if (r.ok() && r.stdout != null && r.stdout.contains("uid=0")) {
@@ -95,6 +96,7 @@ public final class RootShell {
         } else {
             cached = State.DENIED;
         }
+        AppLog.i("root", "Root 授权探测：" + cached);
         return cached;
     }
 

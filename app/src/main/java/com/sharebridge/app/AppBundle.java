@@ -787,11 +787,13 @@ public final class AppBundle {
             if (detail.length() > 300) detail = detail.substring(0, 300);
             result.allOk = false;
             result.keepStaging = true;
+            AppLog.e("app", pkg + " 安装失败，数据目录未放置");
             result.lines.add(label + "（" + pkg + "）：安装失败"
                     + (detail.isEmpty() ? "（" + pm.describe() + "）" : "：" + detail)
                     + "；数据目录未放置，保留在暂存目录");
             return;
         }
+        AppLog.i("app", pkg + " 安装成功（" + apkFiles.size() + " 个 APK）");
         result.lines.add(label + "（" + pkg + "）：安装成功"
                 + (apkFiles.size() > 1 ? "（含 " + (apkFiles.size() - 1) + " 个 split）" : ""));
 
@@ -877,6 +879,8 @@ public final class AppBundle {
                 + (restoreconMissing ? "；restorecon 不可用或失败，SELinux 标签未刷新" : "")
                 + (level < 2 && !restored.isEmpty()
                         ? "；shell 身份无法修正属主/SELinux（外部目录一般不受影响）" : ""));
+        AppLog.i("app", pkg + " 数据目录已放置 " + restored.size() + " 个"
+                + (notRestored.isEmpty() ? "" : "，未放置 " + notRestored.size() + " 个"));
         if (!notRestored.isEmpty()) {
             result.keepStaging = true;
             result.lines.add("  未放置：" + join(notRestored, "；")

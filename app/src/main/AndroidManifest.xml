@@ -52,6 +52,14 @@
             android:exported="true"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
+        <!-- Shares exported log files from cacheDir/logs (read-only,
+             per-URI grants only; see LogFileProvider). -->
+        <provider
+            android:name=".LogFileProvider"
+            android:authorities="com.sharebridge.app.logfiles"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

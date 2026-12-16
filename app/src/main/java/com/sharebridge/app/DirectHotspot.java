@@ -128,6 +128,7 @@ public final class DirectHotspot {
         public void stop() {
             if (stopped) return;
             stopped = true;
+            AppLog.i("direct", "关闭发送端热点（" + method + "）");
             if (p2pManager != null && p2pChannel != null) {
                 removeP2pGroup(p2pManager, p2pChannel);
                 p2pManager = null;
@@ -192,6 +193,8 @@ public final class DirectHotspot {
                         a.localOnly ? Method.CMD_LOCAL_ONLY : Method.CMD_TETHERED,
                         a.description, bandwidthPref, shell);
                 s.ip = ip;
+                AppLog.i("direct", "热点已开启 · " + s.method + " · "
+                        + a.description + " · " + ip);
                 return s;
             }
         }
@@ -207,15 +210,23 @@ public final class DirectHotspot {
             if (plan == DirectConfig.SenderPlan.P2P_THEN_LOCAL
                     || plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL) {
                 try {
-                    return startP2pGroup(ctx, bandwidthPref,
+                    Session s = startP2pGroup(ctx, bandwidthPref,
                             plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL);
+                    AppLog.i("direct", "Wi-Fi Direct 组已建立 · "
+                            + DirectConfig.frequencyLabel(s.frequencyMhz)
+                            + (s.ip != null ? " · " + s.ip : ""));
+                    return s;
                 } catch (Exception e) {
                     p2pError = e.getMessage();
+                    AppLog.w("direct", "Wi-Fi Direct 建组失败，回退本地热点: "
+                            + p2pError);
                 }
             }
         }
         try {
             Session s = startPublicLocalOnly(ctx, bandwidthPref);
+            AppLog.i("direct", "本地热点已开启（频段由系统选择）"
+                    + (s.ip != null ? " · " + s.ip : ""));
             if (p2pError != null) {
                 s.fallbackNote = "Wi-Fi Direct 建组失败（" + p2pError
                         + "），已回退系统本地热点（频段由系统选择）";
@@ -230,6 +241,7 @@ public final class DirectHotspot {
                 msg = "特权热点失败后回退系统本地热点也失败：" + msg
                         + "\n（若系统热点已开，请先关闭再重试）";
             }
+            AppLog.e("direct", "热点开启失败: " + msg);
             throw new Exception(msg);
         }
     }

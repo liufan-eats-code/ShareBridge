@@ -180,6 +180,7 @@ public final class AdbShellManager {
         if (!supported()) throw new IOException("内置 ADB 需要 Android 11 以上");
         boolean ok = manager().pair("127.0.0.1", port, code);
         if (ok) prefs.edit().putBoolean("adb_paired", true).apply();
+        AppLog.i("adb", "内置无线调试配对" + (ok ? "成功" : "失败"));
         return ok;
     }
 
@@ -190,6 +191,7 @@ public final class AdbShellManager {
         if (m.isConnected()) return true;
         boolean ok = m.connect("127.0.0.1", port);
         if (ok) prefs.edit().putBoolean("adb_paired", true).apply();
+        AppLog.i("adb", "内置 ADB 连接" + (ok ? "成功" : "失败"));
         return ok;
     }
 
@@ -203,6 +205,7 @@ public final class AdbShellManager {
         if (m.isConnected()) return true;
         boolean ok = m.connectTls(context, 15000);
         if (ok) prefs.edit().putBoolean("adb_paired", true).apply();
+        AppLog.i("adb", "内置 ADB 自动连接（mDNS）" + (ok ? "成功" : "失败"));
         return ok;
     }
 
