@@ -43,7 +43,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -98,12 +102,24 @@ public final class AiAssistant {
         void applySuggestion(String transport, String privilege);
         boolean confirmBeforeSend();
         void setConfirmBeforeSend(boolean v);
+        /** Effective send privilege level: 0 normal, 1 ADB, 2 Root. */
+        int privilegeLevel();
+        /**
+         * Executes one AI tool (read-only directly, actions only after the
+         * user confirmed in the window). Background thread; returns the
+         * result text fed back to the model. Gate errors are returned as
+         * text, not thrown, so the model can explain and suggest switching.
+         */
+        String executeTool(String name, String argsJson);
     }
 
     private static final String SYSTEM =
             "你是 ShareBridge（安卓局域网文件传输应用）内置的 AI 助手。"
             + "用简洁中文回答，优先给出可操作的步骤。"
-            + "你只能建议，不能直接执行删除、发送、Root 等操作；涉及操作时说明让用户点哪里确认。";
+            + "你可以使用工具查看本机目录、文件、待发送列表、状态、日志和已装应用，"
+            + "也可以提议加入待发送、切换模式、开始/取消分享、执行 shell 命令；"
+            + "动作类工具必须等用户在窗口内点确认才会执行，拒绝时不要重复提议同一动作。"
+            + "工具权限受当前档位（普通/ADB/Root）约束，档位不足时明示并可建议切换（切换需确认）。";
 
     private final Activity act;
     private final FrameLayout root;
@@ -124,12 +140,41 @@ public final class AiAssistant {
     private Runnable lastRetry;
 
     private final List<AiClient.Msg> history = new ArrayList<>();
+    private String summary = "";
+    private boolean historyLoaded;
 
     public AiAssistant(Activity act, FrameLayout root, Host host) {
         this.act = act;
         this.root = root;
         this.host = host;
         this.prefs = act.getSharedPreferences("sharebridge", Context.MODE_PRIVATE);
+        loadHistory();
+    }
+
+    private File historyFile() {
+        return new File(act.getFilesDir(), "ai-history.json");
+    }
+
+    /** History persists until the user clears it manually. */
+    private void loadHistory() {
+        if (historyLoaded) return;
+        historyLoaded = true;
+        try {
+            AiHistory.Loaded loaded = AiHistory.load(historyFile());
+            history.addAll(AiHistory.toAiMessages(loaded.messages));
+            summary = loaded.summary == null ? "" : loaded.summary;
+        } catch (Throwable e) {
+            AppLog.w("ai", "AI 历史读取失败 " + e.getMessage());
+        }
+    }
+
+    private void saveHistory() {
+        try {
+            AiHistory.save(historyFile(),
+                    AiHistory.fromAiMessages(history), summary);
+        } catch (Throwable e) {
+            AppLog.w("ai", "AI 历史保存失败 " + e.getMessage());
+        }
     }
 
     // ------------------------------------------------------------ ball
@@ -319,8 +364,11 @@ public final class AiAssistant {
         clear.setPadding(Theme.dp(act, 8), Theme.dp(act, 6), Theme.dp(act, 8), Theme.dp(act, 6));
         clear.setOnClickListener(v -> {
             history.clear();
+            summary = "";
+            prefs.edit().putInt("ai_compressed_upto", 0).apply();
+            saveHistory();
             msgList.removeAllViews();
-            addSystemNote("对话已清空。");
+            addSystemNote("对话已清空（本地历史已删除）。");
         });
         head.addView(clear);
         TextView close = Ui.text(act, "✕", 15, Theme.TEXT_DIM, Theme.body());
@@ -403,6 +451,19 @@ public final class AiAssistant {
         card.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0)
                 .setDuration(240).start();
 
+        if (msgList.getChildCount() == 0 && !history.isEmpty()) {
+            if (!summary.isEmpty()) {
+                addSystemNote("已恢复历史对话（早期内容已自动压缩为摘要，本地记录保留）。");
+            }
+            int from = Math.max(0, history.size() - 60);
+            for (int i = from; i < history.size(); i++) {
+                AiClient.Msg m = history.get(i);
+                if ("user".equals(m.role)) addBubble(m.content, true);
+                else if ("assistant".equals(m.role) && !m.content.isEmpty()) {
+                    addBubble(m.content, false);
+                }
+            }
+        }
         if (msgList.getChildCount() == 0) {
             if (!cfg.ready()) {
                 addSystemNote("先配置 AI 接口才能对话：点右上角「设置」，填 Base URL、API Key 和模型名"
@@ -545,20 +606,13 @@ public final class AiAssistant {
         addBubble(displayText, true);
         final TextView bubble = addBubble("思考中…", false);
         setBusy(true);
-        final List<AiClient.Msg> messages = new ArrayList<>();
-        messages.add(new AiClient.Msg("system", SYSTEM));
-        int from = Math.max(0, history.size() - 12);
-        messages.addAll(history.subList(from, history.size()));
-        messages.add(new AiClient.Msg("user", prompt));
-
         lastRetry = () -> ask(displayText, prompt, onReply);
-        final StringBuilder streamed = new StringBuilder();
         final AiClient.Config cfg = host.aiConfig();
         final long startedAt = System.currentTimeMillis();
         AppLog.i("ai", "AI 请求开始 model=" + cfg.model
                 + " host=" + hostOf(cfg.baseUrl)
                 + " endpoint=" + cfg.endpoint());
-        // Elapsed ticker: a slow reasoning model must not look like a hang.
+        final StringBuilder streamed = new StringBuilder();
         final Runnable[] ticker = new Runnable[1];
         ticker[0] = () -> {
             if (!busy) return;
@@ -571,26 +625,30 @@ public final class AiAssistant {
         ui.postDelayed(ticker[0], 1000);
         new Thread(() -> {
             try {
-                String reply = AiClient.chat(cfg, messages, chunk -> {
-                    if (chunk.isEmpty()) return; // reasoning progress tick
-                    streamed.append(chunk);
-                    final String snapshot = streamed.toString();
-                    ui.post(() -> {
-                        bubble.setText(snapshot);
-                        scrollToBottom();
-                    });
-                });
+                maybeCompress(cfg);
+                final List<AiClient.Msg> messages = new ArrayList<>();
+                messages.add(new AiClient.Msg("system", SYSTEM
+                        + (summary.isEmpty() ? ""
+                                : "\n\n此前对话摘要（自动压缩）：\n" + summary)
+                        + "\n\n当前状态：\n" + host.contextSummary()));
+                int from = Math.max(0, history.size() - 24);
+                messages.addAll(history.subList(from, history.size()));
+                messages.add(new AiClient.Msg("user", prompt));
+
+                String reply = runToolLoop(cfg, messages, bubble, streamed);
                 long elapsed = System.currentTimeMillis() - startedAt;
                 AppLog.i("ai", "AI 请求成功 model=" + cfg.model
                         + " elapsedMs=" + elapsed
                         + " replyChars=" + reply.length());
+                final String finalReply = reply;
                 ui.post(() -> {
                     setBusy(false);
-                    bubble.setText(reply.isEmpty() ? "（空回复）" : reply);
+                    bubble.setText(finalReply.isEmpty() ? "（空回复）" : finalReply);
                     history.add(new AiClient.Msg("user", displayText));
-                    history.add(new AiClient.Msg("assistant", reply));
-                    addActionRow("复制回复", v -> copyText(reply));
-                    if (onReply != null) onReply.accept(reply);
+                    history.add(new AiClient.Msg("assistant", finalReply));
+                    saveHistory();
+                    addActionRow("复制回复", v -> copyText(finalReply));
+                    if (onReply != null) onReply.accept(finalReply);
                     scrollToBottom();
                 });
             } catch (Throwable e) {
@@ -612,6 +670,219 @@ public final class AiAssistant {
                 });
             }
         }, "ai-chat").start();
+    }
+
+    /**
+     * Tool loop: model may call read-only tools (executed immediately,
+     * visible in the window) and action tools (confirmation card first).
+     * Interfaces without tools support fall back to structured text calls.
+     * Background thread; confirmation blocks on a latch until the user taps.
+     */
+    private String runToolLoop(AiClient.Config cfg, List<AiClient.Msg> messages,
+                               final TextView bubble, final StringBuilder streamed)
+            throws Exception {
+        boolean useTools = true;
+        for (int round = 0; round < 6; round++) {
+            streamed.setLength(0);
+            AiClient.ChatResult result;
+            try {
+                result = AiClient.chatWithTools(cfg, messages, useTools, chunk -> {
+                    if (chunk.isEmpty()) return;
+                    streamed.append(chunk);
+                    final String snapshot = streamed.toString();
+                    ui.post(() -> {
+                        bubble.setText(snapshot);
+                        scrollToBottom();
+                    });
+                });
+            } catch (AiClient.AiException e) {
+                if (useTools && e.httpCode == 400
+                        && e.getMessage() != null
+                        && e.getMessage().contains(AiClient.TOOLS_UNSUPPORTED)) {
+                    useTools = false;
+                    AppLog.i("ai", "接口不支持 tools，回退结构化文本工具协议");
+                    AiClient.Msg sys = messages.get(0);
+                    messages.set(0, new AiClient.Msg("system",
+                            sys.content + "\n\n" + AiTools.fallbackInstruction()));
+                    continue;
+                }
+                throw e;
+            }
+            List<AiTools.Call> calls = result.toolCalls;
+            if (!useTools && (calls == null || calls.isEmpty())) {
+                calls = AiTools.parseTextCalls(result.content);
+            }
+            if (calls == null || calls.isEmpty()) {
+                return result.content == null ? "" : result.content;
+            }
+            if (useTools) {
+                messages.add(AiClient.Msg.assistantToolCalls(result.content, calls));
+            } else {
+                messages.add(new AiClient.Msg("assistant", result.content));
+            }
+            for (AiTools.Call call : calls) {
+                String toolResult = executeOneTool(call);
+                if (useTools) {
+                    messages.add(AiClient.Msg.toolResult(
+                            call.id, call.name, toolResult));
+                } else {
+                    messages.add(new AiClient.Msg("user",
+                            "工具 " + call.name + " 执行结果：\n" + toolResult
+                                    + "\n请基于结果继续回答或调用下一个工具。"));
+                }
+            }
+            ui.post(() -> bubble.setText("思考中…"));
+        }
+        return "工具调用轮次过多，已停止。可以换个说法再试。";
+    }
+
+    /** Executes one tool with gate check, visibility and confirmation. */
+    private String executeOneTool(final AiTools.Call call) {
+        String path = AiTools.argString(call.argsJson, "path");
+        String gate = AiTools.gateError(call.name, host.privilegeLevel(), path);
+        if (gate != null) {
+            AppLog.w("ai", "AI 工具被权限拦截 " + call.name + " " + gate);
+            ui.post(() -> addSystemNote("工具 " + call.name + " 被权限拦截：" + gate));
+            return "权限不足：" + gate
+                    + "。当前档位无法执行，可建议用户切换权限档位（需用户确认）。";
+        }
+        if (AiTools.isAction(call.name)) {
+            boolean ok = confirmTool(call);
+            if (!ok) {
+                AppLog.i("ai", "AI 动作工具被用户拒绝 " + call.name);
+                return "用户拒绝执行该动作。不要重复提议同一动作。";
+            }
+        } else {
+            ui.post(() -> addSystemNote("正在执行：" + AiTools.describe(call.name, call.argsJson) + "…"));
+        }
+        String argsSummary = AiClient.sanitizeForAi(
+                call.argsJson == null ? "" : call.argsJson, 500);
+        AppLog.i("ai", "AI 工具调用 " + call.name + " args=" + argsSummary);
+        String result;
+        try {
+            result = host.executeTool(call.name, call.argsJson);
+        } catch (Throwable e) {
+            result = "执行失败：" + e.getMessage();
+        }
+        if (result == null) result = "";
+        if (result.length() > 12000) result = result.substring(0, 12000) + "\n…（已截断）";
+        AppLog.i("ai", "AI 工具结果 " + call.name + " chars=" + result.length());
+        return result;
+    }
+
+    /** Confirmation card in the window; blocks the tool thread until tapped. */
+    private boolean confirmTool(final AiTools.Call call) {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicBoolean approved = new AtomicBoolean(false);
+        final boolean dangerous = "run_shell".equals(call.name)
+                && AiTools.isDangerousCommand(
+                        AiTools.argString(call.argsJson, "command"));
+        ui.post(() -> {
+            LinearLayout card = Ui.column(act);
+            card.setBackground(Theme.roundStroke(act,
+                    dangerous ? 0xFFF6E3D3 : Theme.BG_ELEV, 16,
+                    dangerous ? Theme.RED : Theme.LINE, 1));
+            int p = Theme.dp(act, 12);
+            card.setPadding(p, p, p, p);
+            card.addView(Ui.text(act,
+                    dangerous ? "⚠ 危险操作确认" : "AI 请求执行动作",
+                    13, dangerous ? Theme.RED : Theme.TEXT, Theme.uiMedium()));
+            card.addView(Ui.spacer(act, 6));
+            TextView desc = Ui.text(act,
+                    AiTools.describe(call.name, call.argsJson),
+                    12.5f, Theme.TEXT, Theme.body());
+            desc.setTextIsSelectable(true);
+            card.addView(desc);
+            if (dangerous) {
+                card.addView(Ui.spacer(act, 4));
+                card.addView(Ui.text(act,
+                        "该命令可能删除数据或改变系统状态，确认前请仔细核对全文。",
+                        11.5f, Theme.RED, Theme.body()));
+            }
+            card.addView(Ui.spacer(act, 10));
+            LinearLayout btns = Ui.row(act);
+            TextView yes = Ui.button(act, "确认执行",
+                    dangerous ? Theme.RED : Theme.ACCENT, 0xFFFFFFFF);
+            yes.setTextSize(13);
+            TextView no = Ui.ghost(act, "拒绝");
+            no.setTextSize(13);
+            btns.addView(yes);
+            btns.addView(Ui.hspacer(act, 10));
+            btns.addView(no);
+            card.addView(btns);
+            msgList.addView(card);
+            msgList.addView(Ui.spacer(act, 8));
+            scrollToBottom();
+            yes.setOnClickListener(v -> {
+                approved.set(true);
+                yes.setEnabled(false);
+                no.setEnabled(false);
+                yes.setText("已确认");
+                latch.countDown();
+            });
+            no.setOnClickListener(v -> {
+                approved.set(false);
+                yes.setEnabled(false);
+                no.setEnabled(false);
+                no.setText("已拒绝");
+                latch.countDown();
+            });
+        });
+        try {
+            // Generous wait; timeout counts as rejection, never auto-run.
+            if (!latch.await(10, TimeUnit.MINUTES)) return false;
+        } catch (InterruptedException e) {
+            return false;
+        }
+        return approved.get();
+    }
+
+    /**
+     * Auto-compress: when estimated context exceeds the threshold, older
+     * turns are summarized by the current model (local truncation fallback).
+     * Local history records are kept; only the sent context shrinks.
+     */
+    private void maybeCompress(AiClient.Config cfg) {
+        int threshold = prefs.getInt("ai_compress_threshold", AiHistory.MID);
+        if (threshold <= 0) return;
+        List<AiHistory.Msg> hist = AiHistory.fromAiMessages(history);
+        int tokens = AiHistory.estimateTokens(hist, summary);
+        if (!AiHistory.shouldCompress(tokens, threshold)) return;
+        // Only summarize turns not already folded into the summary.
+        int upto = Math.min(prefs.getInt("ai_compressed_upto", 0), hist.size());
+        List<AiHistory.Msg> fresh = hist.subList(upto, hist.size());
+        AiHistory.Split split = AiHistory.splitForCompression(fresh, 12);
+        if (split.toSummarize.isEmpty()) return;
+        String newSummary = null;
+        try {
+            List<AiClient.Msg> msgs =
+                    AiHistory.buildSummaryMessages(split.toSummarize, summary);
+            newSummary = AiClient.chat(cfg, msgs, null);
+        } catch (Throwable e) {
+            AppLog.w("ai", "AI 上下文摘要失败，本地截断兜底 " + e.getMessage());
+        }
+        if (newSummary == null || newSummary.trim().isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            if (!summary.isEmpty()) sb.append(summary).append("\n");
+            for (AiHistory.Msg m : split.toSummarize) {
+                String c = m.content == null ? "" : m.content;
+                if (c.length() > 120) c = c.substring(0, 120) + "…";
+                sb.append(m.role).append("：").append(c).append("\n");
+            }
+            newSummary = sb.toString();
+            if (newSummary.length() > 4000) {
+                newSummary = newSummary.substring(newSummary.length() - 4000);
+            }
+        }
+        summary = AiHistory.mergeSummary(summary, newSummary);
+        prefs.edit().putInt("ai_compressed_upto",
+                upto + split.toSummarize.size()).apply();
+        // Local history record is kept in full (storage cap applies on
+        // save); compression only affects what is sent to the model.
+        saveHistory();
+        AppLog.i("ai", "AI 上下文已自动压缩 tokens~" + tokens
+                + " summarized=" + split.toSummarize.size());
+        ui.post(() -> addSystemNote("上下文已自动压缩（早期对话已总结，本地历史保留）。"));
     }
 
     private void copyText(String text) {

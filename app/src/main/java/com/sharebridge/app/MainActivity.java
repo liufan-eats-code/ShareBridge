@@ -280,6 +280,9 @@ public class MainActivity extends Activity {
     private TextView previewNextBtn;
     private TextView previewStatus;
     private LinearLayout previewVideoControls;
+    private AudioPreview.Bar previewAudioBar;
+    private AudioPreview.Bar pickerAudioBar;
+    private LinearLayout pickerAudioHost;
     private TextView previewPlayBtn;
     private SeekBar previewSeek;
     private TextView previewTime;
@@ -434,6 +437,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        AudioPreview.stop();
         closePreview(false);
         super.onDestroy();
         stopScanCamera();
@@ -1446,6 +1450,7 @@ public class MainActivity extends Activity {
     }
 
     private void clear() {
+        AudioPreview.stop();
         closePreview(false);
         stopScanCamera();
         if (rootBrowserBar != null) {
@@ -2213,7 +2218,252 @@ public class MainActivity extends Activity {
             @Override public void setConfirmBeforeSend(boolean v) {
                 prefs.edit().putBoolean("ai_confirm_send", v).apply();
             }
+            @Override public int privilegeLevel() { return levelFor(sendMode); }
+            @Override public String executeTool(String name, String argsJson) {
+                return aiExecuteTool(name, argsJson);
+            }
         };
+    }
+
+    /**
+     * AI tool execution, strictly bounded by the current send privilege
+     * level. Read-only tools run directly; action tools reach here only
+     * after the user confirmed in the AI window. Background thread.
+     */
+    private String aiExecuteTool(String name, String argsJson) {
+        int level = levelFor(sendMode);
+        String path = AiTools.argString(argsJson, "path");
+        String gate = AiTools.gateError(name, level, path);
+        if (gate != null) return "权限不足：" + gate;
+        try {
+            switch (name) {
+                case "list_dir": return aiToolListDir(path, level);
+                case "file_info": return aiToolFileInfo(path, level);
+                case "pending_list": {
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("待发送 ").append(picked.size()).append(" 项：\n");
+                    for (int i = 0; i < picked.size(); i++) {
+                        Source src = picked.get(i);
+                        sb.append(i).append(". ").append(src.relPath())
+                                .append(" (").append(Fmt.bytes(src.size())).append(")\n");
+                    }
+                    return sb.toString();
+                }
+                case "transfer_status": return aiContextSummary();
+                case "recent_log": {
+                    int lines = AiTools.argInt(argsJson, "lines", 100);
+                    lines = Math.max(1, Math.min(500, lines));
+                    String log = AppLog.readRecent(60000);
+                    String[] all = log.split("\n");
+                    int from = Math.max(0, all.length - lines);
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = from; i < all.length; i++) sb.append(all[i]).append("\n");
+                    return AiClient.sanitizeForAi(sb.toString(), 12000);
+                }
+                case "installed_apps": {
+                    String q = AiTools.argString(argsJson, "query");
+                    StringBuilder sb = new StringBuilder();
+                    int count = 0;
+                    for (android.content.pm.ApplicationInfo ai
+                            : getPackageManager().getInstalledApplications(0)) {
+                        String label = String.valueOf(
+                                getPackageManager().getApplicationLabel(ai));
+                        if (q != null && !q.isEmpty()
+                                && !label.toLowerCase().contains(q.toLowerCase())
+                                && !ai.packageName.toLowerCase().contains(q.toLowerCase())) {
+                            continue;
+                        }
+                        sb.append(label).append(" (").append(ai.packageName).append(")\n");
+                        if (++count >= 100) { sb.append("…（已截断）\n"); break; }
+                    }
+                    return count == 0 ? "没有匹配的应用" : sb.toString();
+                }
+                case "add_to_pending": return aiToolAddPending(path, level);
+                case "remove_pending": {
+                    final int idx = AiTools.argInt(argsJson, "index", -1);
+                    // picked is a plain ArrayList shared with the UI thread
+                    // (renderPickedRows walks it); mutate it there, not here.
+                    final String[] removed = new String[1];
+                    runOnUiThreadAndWait(() -> {
+                        if (idx < 0 || idx >= picked.size()) return;
+                        removed[0] = picked.remove(idx).relPath();
+                        if ("send".equals(screen)) refreshFilesInline();
+                    });
+                    if (removed[0] == null) return "序号无效";
+                    return "已移除 " + removed[0];
+                }
+                case "switch_mode": {
+                    String priv = AiTools.argString(argsJson, "privilege");
+                    String trans = AiTools.argString(argsJson, "transport");
+                    if (priv == null && trans == null) return "未指定要切换的档位或方式";
+                    final String fPriv = priv, fTrans = trans;
+                    ui.post(() -> {
+                        if (fPriv != null) {
+                            sendMode = PrivilegeMode.fromPref(fPriv);
+                            prefs.edit().putString("send_privilege", fPriv).apply();
+                        }
+                        if (fTrans != null) {
+                            sendTransport = "direct".equals(fTrans)
+                                    ? TransportMode.DIRECT : TransportMode.LAN;
+                            prefs.edit().putString("send_transport", fTrans).apply();
+                        }
+                        toast("AI 已按确认切换模式");
+                        refreshScreen();
+                    });
+                    return "已切换：权限=" + sendMode.label
+                            + " 方式=" + (trans == null ? sendTransport.label : trans);
+                }
+                case "start_share": {
+                    if (picked.isEmpty() && pickedDirs.isEmpty()) {
+                        return "待发送列表为空，无法开始分享";
+                    }
+                    if (share != null) return "已经在分享中";
+                    ui.post(() -> startShare());
+                    return "已开始分享（等待对端连接与批准）";
+                }
+                case "cancel_share": {
+                    if (share == null) return "当前没有进行中的分享";
+                    share.cancel();
+                    closeSendShell();
+                    return "已取消分享";
+                }
+                case "run_shell": {
+                    if (level == 0) return "普通档不提供 shell，请切换 ADB/Root（需确认）";
+                    String cmd = AiTools.argString(argsJson, "command");
+                    if (cmd == null || cmd.trim().isEmpty()) return "命令为空";
+                    String err = privShellError(sendMode);
+                    if (err != null) return "权限不可用：" + err;
+                    PrivShell.Result r = shellFor(sendMode).exec(cmd, 30, 8000);
+                    return "exit=" + r.exit + (r.timedOut ? "（超时）" : "")
+                            + "\n" + AiClient.sanitizeForAi(r.stdout, 8000);
+                }
+                default:
+                    return "未知工具 " + name;
+            }
+        } catch (Throwable e) {
+            return "执行失败：" + e.getMessage();
+        }
+    }
+
+    private String aiToolListDir(String path, int level) throws Exception {
+        if (path == null || path.isEmpty()) path = "/storage/emulated/0";
+        StringBuilder sb = new StringBuilder();
+        sb.append(path).append(" 内容：\n");
+        if (level == 0) {
+            File dir = new File(path);
+            if (!dir.isDirectory()) return "不是目录或不可读：" + path;
+            File[] kids = dir.listFiles();
+            if (kids == null) return "无法读取目录（普通档权限不足）：" + path;
+            java.util.Arrays.sort(kids, (a, b) -> a.getName().compareTo(b.getName()));
+            int n = 0;
+            for (File f : kids) {
+                sb.append(f.isDirectory() ? "[目录] " : "[文件] ")
+                        .append(f.getName());
+                if (f.isFile()) sb.append(" (").append(Fmt.bytes(f.length())).append(")");
+                sb.append("\n");
+                if (++n >= 200) { sb.append("…（已截断）\n"); break; }
+            }
+            return sb.toString();
+        }
+        String err = privShellError(sendMode);
+        if (err != null) return "权限不可用：" + err;
+        RootBrowser.Result res = RootBrowser.list(path, shellFor(sendMode));
+        int n = 0;
+        for (RootBrowser.Entry e : res.entries) {
+            sb.append(e.isDir ? "[目录] " : "[文件] ").append(e.name);
+            if (!e.isDir) sb.append(" (").append(Fmt.bytes(e.size)).append(")");
+            sb.append("\n");
+            if (++n >= 200) { sb.append("…（已截断）\n"); break; }
+        }
+        if (res.truncated) sb.append("…（目录过大已截断）\n");
+        return sb.toString();
+    }
+
+    private String aiToolFileInfo(String path, int level) throws Exception {
+        if (path == null || path.isEmpty()) return "未指定路径";
+        if (level == 0) {
+            File f = new File(path);
+            if (!f.exists()) return "不存在或不可读：" + path;
+            return path + "\n类型=" + (f.isDirectory() ? "目录" : "文件")
+                    + "\n大小=" + Fmt.bytes(f.length())
+                    + "\n修改=" + new java.util.Date(f.lastModified());
+        }
+        String err = privShellError(sendMode);
+        if (err != null) return "权限不可用：" + err;
+        PrivShell.Result r = shellFor(sendMode).exec(
+                "stat -c '%F|%s|%y' " + PrivShell.quote(path)
+                        + " 2>/dev/null || ls -ld " + PrivShell.quote(path), 15, 2000);
+        return r.exit == 0 ? path + "\n" + r.stdout.trim()
+                : "无法获取信息（可能不存在）：" + path;
+    }
+
+    private String aiToolAddPending(String path, int level) throws Exception {
+        if (path == null || path.isEmpty()) return "未指定路径";
+        Source src;
+        if (level == 0) {
+            File f = new File(path);
+            if (!f.isFile() || !f.canRead()) {
+                return "普通档无法读取该文件：" + path;
+            }
+            src = new Source.FromFile(f, path);
+        } else {
+            String err = privShellError(sendMode);
+            if (err != null) return "权限不可用：" + err;
+            PrivShell shell = shellFor(sendMode);
+            PrivShell.Result r = shell.exec(
+                    "stat -c '%s|%Y' " + PrivShell.quote(path), 15, 500);
+            if (r.exit != 0) return "文件不存在或不可读：" + path;
+            String[] parts = r.stdout.trim().split("\\|");
+            long size = Long.parseLong(parts[0].trim());
+            long mtime = parts.length > 1 ? Long.parseLong(parts[1].trim()) * 1000L : 0;
+            String rel = path.substring(path.lastIndexOf('/') + 1);
+            File direct = new File(path);
+            src = direct.canRead()
+                    ? new Source.FromFile(direct, path)
+                    : new Source.Privileged(shell, path, size, mtime, rel);
+        }
+        final Source candidate = src;
+        final String[] outcome = new String[1];
+        // Same reason as remove_pending: picked belongs to the UI thread.
+        runOnUiThreadAndWait(() -> {
+            for (Source p : picked) {
+                if (p.relPath().equals(candidate.relPath())
+                        && p.size() == candidate.size()) {
+                    outcome[0] = "已在待发送列表中：" + candidate.relPath();
+                    return;
+                }
+            }
+            picked.add(candidate);
+            if ("send".equals(screen)) refreshFilesInline();
+            outcome[0] = "已加入待发送：" + candidate.relPath()
+                    + " (" + Fmt.bytes(candidate.size()) + ")";
+        });
+        return outcome[0] == null ? "加入待发送失败" : outcome[0];
+    }
+
+    /**
+     * Runs body on the UI thread and waits for it, used by AI tools that must
+     * touch view-owned state (the picked list) from the tool thread.
+     */
+    private void runOnUiThreadAndWait(final Runnable body) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            body.run();
+            return;
+        }
+        final java.util.concurrent.CountDownLatch done =
+                new java.util.concurrent.CountDownLatch(1);
+        ui.post(() -> {
+            try {
+                body.run();
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private String aiContextSummary() {
@@ -2630,6 +2880,32 @@ public class MainActivity extends Activity {
                         prefs.edit().putBoolean("ai_confirm_send", confirmOn.get()).apply();
                     }
                 }));
+        card.addView(Ui.spacer(this, 12));
+        card.addView(Ui.text(this, "对话历史与上下文", 13, Theme.TEXT, Theme.uiMedium()));
+        card.addView(Ui.spacer(this, 4));
+        card.addView(Ui.text(this,
+                "对话历史保存在本机，不手动清空就一直保留（最多 400 条 / 约 2MB，超限裁剪最旧）。"
+                        + "上下文接近阈值时自动把早期对话总结为摘要再发送，本地记录不删。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        card.addView(Ui.spacer(this, 8));
+        int curThreshold = prefs.getInt("ai_compress_threshold", AiHistory.MID);
+        String[] labels = {"关闭", "8k", "16k", "32k"};
+        int[] values = {AiHistory.OFF, AiHistory.LOW, AiHistory.MID, AiHistory.HIGH};
+        int curIdx = 2;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i] == curThreshold) curIdx = i;
+        }
+        ChoiceRow compressPicker = new ChoiceRow(this, labels, curIdx);
+        compressPicker.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                prefs.edit().putInt("ai_compress_threshold", values[index]).apply();
+                toast(index == 0 ? "已关闭自动压缩" : "自动压缩阈值 " + labels[index] + " tokens");
+            }
+        });
+        card.addView(Ui.text(this, "自动压缩阈值（估算 tokens）", 11,
+                Theme.TEXT_DIM, Theme.body()));
+        card.addView(Ui.spacer(this, 6));
+        card.addView(compressPicker);
         return card;
     }
 
@@ -3284,6 +3560,27 @@ public class MainActivity extends Activity {
             col.addView(n);
             col.addView(Ui.mono(this, Fmt.bytes(src.size()), 11, Theme.TEXT_MUTE));
             r.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (isAudioName(src.name())
+                    && (src instanceof Source.FromFile || src instanceof Source.FromUri)) {
+                final String akey = "pending:" + src.relPath() + ":" + src.size();
+                TextView play = Ui.text(this,
+                        AudioPreview.isPlaying(akey) ? "⏸" : "▶", 15,
+                        Theme.ACCENT_DEEP, Theme.body());
+                play.setPadding(Theme.dp(this, 10), Theme.dp(this, 8),
+                        Theme.dp(this, 4), Theme.dp(this, 8));
+                play.setClickable(true);
+                play.setContentDescription("播放预览 " + src.name());
+                play.setOnClickListener(x -> {
+                    boolean ok = src instanceof Source.FromFile
+                            ? AudioPreview.toggleFile(akey,
+                                    ((Source.FromFile) src).file())
+                            : AudioPreview.toggle(this, akey,
+                                    ((Source.FromUri) src).uri());
+                    if (!ok) toast("无法播放此音频");
+                    play.setText(AudioPreview.isPlaying(akey) ? "⏸" : "▶");
+                });
+                r.addView(play);
+            }
             TextView rm = Ui.text(this, "✕", 14, Theme.TEXT_MUTE, Theme.body());
             rm.setPadding(Theme.dp(this, 12), Theme.dp(this, 8), 0, Theme.dp(this, 8));
             rm.setClickable(true);
@@ -4069,6 +4366,42 @@ public class MainActivity extends Activity {
         updateMediaBar();
     }
 
+    /** Inline recording player pinned above the picker bottom bar. */
+    private void showAudioBar(final MediaEntry e) {
+        if (pickerAudioHost == null) return;
+        pickerAudioHost.removeAllViews();
+        pickerAudioBar = new AudioPreview.Bar(this);
+        final String key = e.uri.toString();
+        pickerAudioBar.bind(key, e.durationMs, () -> {
+            if (!AudioPreview.toggle(this, key, e.uri)) toast("无法播放此录音");
+            pickerAudioBar.refresh(e.durationMs);
+        });
+        LinearLayout wrap = Ui.column(this);
+        wrap.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 14, Theme.LINE, 1));
+        int pad = Theme.dp(this, 10);
+        wrap.setPadding(pad, pad, pad, pad);
+        TextView t = Ui.text(this, "♪ " + e.name, 12, Theme.TEXT, Theme.body());
+        t.setMaxLines(1);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        wrap.addView(t);
+        wrap.addView(Ui.spacer(this, 4));
+        wrap.addView(pickerAudioBar.view);
+        pickerAudioHost.addView(wrap);
+        pickerAudioHost.setVisibility(View.VISIBLE);
+        AudioPreview.setListener((k, playing, pos, dur) -> ui.post(() -> {
+            if (pickerAudioBar != null) pickerAudioBar.refresh(e.durationMs);
+            if (previewAudioBar != null) previewAudioBar.refresh(0);
+        }));
+    }
+
+    private static boolean isAudioName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase();
+        return n.endsWith(".mp3") || n.endsWith(".m4a") || n.endsWith(".aac")
+                || n.endsWith(".amr") || n.endsWith(".ogg") || n.endsWith(".wav")
+                || n.endsWith(".flac") || n.endsWith(".opus");
+    }
+
     private View mediaRow(final MediaEntry e) {
         LinearLayout r = Ui.row(this);
         r.setPadding(0, Theme.dp(this, 8), 0, Theme.dp(this, 8));
@@ -4113,11 +4446,22 @@ public class MainActivity extends Activity {
             r.addView(thumb);
             r.addView(Ui.hspacer(this, 12));
         } else {
-            TextView glyph = Ui.text(this, "♪", 22, Theme.ACCENT_DEEP, Theme.body());
+            TextView glyph = Ui.text(this,
+                    AudioPreview.isPlaying(key) ? "⏸" : "▶", 20,
+                    Theme.ACCENT_DEEP, Theme.body());
             glyph.setGravity(Gravity.CENTER);
             int size = Theme.dp(this, 52);
             glyph.setLayoutParams(new LinearLayout.LayoutParams(size, size));
             glyph.setBackground(Theme.round(this, Theme.PASTEL_PEACH, 8));
+            glyph.setClickable(true);
+            glyph.setContentDescription("播放预览 " + e.name);
+            glyph.setOnClickListener(x -> {
+                if (!AudioPreview.toggle(this, key, e.uri)) {
+                    toast("无法播放此录音");
+                }
+                glyph.setText(AudioPreview.isPlaying(key) ? "⏸" : "▶");
+                showAudioBar(e);
+            });
             r.addView(glyph);
             r.addView(Ui.hspacer(this, 12));
         }
@@ -4147,7 +4491,7 @@ public class MainActivity extends Activity {
         col.addView(metaView);
         r.addView(col, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (mediaCategory.hasThumbnail()) {
+        if (true) {
             TextView preview = Ui.ghost(this, "预览");
             preview.setTextSize(12);
             preview.setPadding(Theme.dp(this, 10), Theme.dp(this, 8),
@@ -4232,12 +4576,19 @@ public class MainActivity extends Activity {
         add.setOnClickListener(x -> addSelectedMedia());
         Ui.press(add);
         bar.addView(add);
+        LinearLayout bottom = Ui.column(this);
+        pickerAudioHost = Ui.column(this);
+        pickerAudioHost.setVisibility(View.GONE);
+        int hp = Theme.dp(this, 14);
+        pickerAudioHost.setPadding(hp, Theme.dp(this, 8), hp, 0);
+        bottom.addView(pickerAudioHost);
+        bottom.addView(bar);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.BOTTOM;
-        root.addView(bar, lp);
+        root.addView(bottom, lp);
         // Reuse the overlay-bar slot so clear() removes it on navigation.
-        rootBrowserBar = bar;
+        rootBrowserBar = bottom;
         updateMediaBar();
     }
 
@@ -4495,6 +4846,9 @@ public class MainActivity extends Activity {
         previewVideoControls.addView(previewTime);
         previewVideoControls.setVisibility(View.GONE);
         v.addView(previewVideoControls);
+        previewAudioBar = new AudioPreview.Bar(this);
+        previewAudioBar.view.setVisibility(View.GONE);
+        v.addView(previewAudioBar.view);
         v.addView(Ui.spacer(this, 10));
 
         previewTitle = Ui.text(this, "", 15, Theme.DARK_TEXT, Theme.body());
@@ -4548,7 +4902,30 @@ public class MainActivity extends Activity {
         if (where != null && !where.isEmpty()) meta.append(" · ").append(where);
         previewMeta.setText(meta.toString());
         updatePreviewSelectBtn();
-        if (e.isVideo()) {
+        AudioPreview.stop();
+        if (e.kind == null) {
+            // Recording preview: big glyph + inline player.
+            previewImage.setVisibility(View.GONE);
+            previewVideo.setVisibility(View.GONE);
+            previewVideoControls.setVisibility(View.GONE);
+            previewStatus.setText("♪ 录音预览");
+            previewStatus.setTextSize(28);
+            previewStatus.setVisibility(View.VISIBLE);
+            previewAudioBar.view.setVisibility(View.VISIBLE);
+            final String key = e.uri.toString();
+            previewAudioBar.bind(key, e.durationMs, () -> {
+                if (!AudioPreview.toggle(this, key, e.uri)) {
+                    toast("无法播放此录音");
+                }
+                previewAudioBar.refresh(e.durationMs);
+            });
+            AudioPreview.setListener((k, playing, pos, dur) -> ui.post(() -> {
+                if (previewAudioBar != null) previewAudioBar.refresh(e.durationMs);
+                if (pickerAudioBar != null) pickerAudioBar.refresh(0);
+            }));
+        } else if (e.isVideo()) {
+            previewAudioBar.view.setVisibility(View.GONE);
+            previewStatus.setTextSize(13);
             previewImage.setVisibility(View.GONE);
             previewVideo.setVisibility(View.VISIBLE);
             previewVideoControls.setVisibility(View.VISIBLE);
@@ -4563,6 +4940,8 @@ public class MainActivity extends Activity {
                 previewStatus.setText("无法播放此视频，仍可勾选发送。");
             }
         } else {
+            previewAudioBar.view.setVisibility(View.GONE);
+            previewStatus.setTextSize(13);
             previewVideo.setVisibility(View.GONE);
             previewVideoControls.setVisibility(View.GONE);
             previewImage.setVisibility(View.VISIBLE);
@@ -4914,12 +5293,19 @@ public class MainActivity extends Activity {
         pack.setOnClickListener(x -> packSelectedApps());
         Ui.press(pack);
         bar.addView(pack);
+        LinearLayout bottom = Ui.column(this);
+        pickerAudioHost = Ui.column(this);
+        pickerAudioHost.setVisibility(View.GONE);
+        int hp = Theme.dp(this, 14);
+        pickerAudioHost.setPadding(hp, Theme.dp(this, 8), hp, 0);
+        bottom.addView(pickerAudioHost);
+        bottom.addView(bar);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.BOTTOM;
-        root.addView(bar, lp);
+        root.addView(bottom, lp);
         // Reuse the overlay-bar slot so clear() removes it on navigation.
-        rootBrowserBar = bar;
+        rootBrowserBar = bottom;
         updateAppBar();
     }
 

@@ -115,8 +115,25 @@ metadata index — names/types/sizes/dates/directories only, never file
 contents — and you tap to add candidates to the pending list), analyze the
 recent log, diagnose connection/speed problems, tidy the pending list, and
 recommend LAN vs Direct. Anything local (file index, log, status summary)
-is shown for confirmation before it is sent to your endpoint, and the AI
-cannot execute actions itself: it suggests, you confirm.
+is shown for confirmation before it is sent to your endpoint.
+
+The AI can also use tools bounded by the current privilege level
+(normal / ADB / Root): read-only tools (list directories, file info,
+pending list, transfer status, recent log, installed apps) run directly
+and are shown in the window; action tools (add/remove pending items,
+switch mode/transport, start/cancel a share, run a shell command) always
+wait for your tap on a confirmation card, with dangerous commands flagged
+in red. Normal mode cannot read `/data/data` through the AI, and shell is
+unavailable below ADB. Every tool call is logged (never the API key).
+Interfaces without function-calling support fall back to a structured
+text tool protocol.
+
+Chat history is stored on-device and kept until you clear it manually
+(max 400 messages / ~2 MB, oldest trimmed). When the estimated context
+passes the threshold chosen in Settings (8k/16k/32k tokens, or off),
+older turns are automatically summarized by your model before sending;
+the local record is not deleted. Recordings can be preview-played from
+the recordings picker, the pending list, and the media preview page.
 
 ## Where received files go
 
@@ -176,7 +193,10 @@ app/src/main/java/com/sharebridge/app/
   Storage.java          save-path resolution, MediaStore export, permission checks
   MediaLibrary.java     media-picker pure logic: permissions, merge order, preview nav
   ZoomImageView.java    preview photo surface: pinch/drag/double-tap zoom, swipe
-  AiAssistant.java      floating-ball AI chat window + quick actions
+  AiAssistant.java      floating-ball AI chat window, tools, history
+  AiTools.java          AI tool definitions, permission gates, text fallback
+  AiHistory.java        chat history persistence + context compression
+  AudioPreview.java     singleton recording preview player
   AiClient.java         OpenAI-compatible client (streaming, pure-logic parsing)
   AiKeyStore.java       AI settings; API key in AndroidKeyStore AES-GCM
   Source.java           file picking

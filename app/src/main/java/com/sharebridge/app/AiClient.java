@@ -204,13 +204,61 @@ public final class AiClient {
         return out;
     }
 
-    /** One chat turn; role is "system", "user" or "assistant". */
+    /**
+     * One chat turn; role is "system", "user", "assistant" or "tool".
+     * The optional fields carry the tool protocol: an assistant turn that
+     * requested tools sets {@link #toolCallsJson} (the raw tool_calls array,
+     * see {@link AiTools#toolCallsJson}); a tool-result turn uses role
+     * "tool" with {@link #toolCallId} (and optionally {@link #name}).
+     */
     public static final class Msg {
         public final String role;
         public final String content;
+        /** Tool-result turns: id of the call this answers. */
+        public String toolCallId;
+        /** Assistant tool-call turns: raw JSON tool_calls array. */
+        public String toolCallsJson;
+        /** Tool-result turns: tool name (some gateways want it). */
+        public String name;
+
         public Msg(String role, String content) {
             this.role = role;
             this.content = content == null ? "" : content;
+        }
+
+        public Msg(String role, String content, String toolCallId,
+                   String toolCallsJson, String name) {
+            this(role, content);
+            this.toolCallId = toolCallId;
+            this.toolCallsJson = toolCallsJson;
+            this.name = name;
+        }
+
+        /** A tool result to send back after executing a call. */
+        public static Msg toolResult(String toolCallId, String name,
+                                     String content) {
+            Msg m = new Msg("tool", content);
+            m.toolCallId = toolCallId;
+            m.name = name;
+            return m;
+        }
+
+        /** The assistant turn that requested {@code calls}, echoed back. */
+        public static Msg assistantToolCalls(String content,
+                                             List<AiTools.Call> calls) {
+            Msg m = new Msg("assistant", content);
+            m.toolCallsJson = AiTools.toolCallsJson(calls);
+            return m;
+        }
+    }
+
+    /** Chat outcome with tool calls: text content plus requested calls. */
+    public static final class ChatResult {
+        public String content = "";
+        public List<AiTools.Call> toolCalls = new ArrayList<>();
+
+        public boolean hasToolCalls() {
+            return toolCalls != null && !toolCalls.isEmpty();
         }
     }
 
@@ -235,22 +283,58 @@ public final class AiClient {
 
     public static String buildRequestJson(Config cfg, List<Msg> messages,
                                           boolean stream, boolean includeTemperature) {
+        return buildRequestJson(cfg, messages, stream, includeTemperature, false);
+    }
+
+    /**
+     * Full request body. With {@code useTools} the {@link AiTools} catalogue
+     * is attached ({@code tools} + {@code tool_choice:"auto"}). Tool turns
+     * serialize with their protocol fields: role "tool" carries
+     * tool_call_id/name, an assistant turn with toolCallsJson carries the
+     * raw tool_calls array (dropped when it is not a valid JSON array).
+     */
+    public static String buildRequestJson(Config cfg, List<Msg> messages,
+                                          boolean stream, boolean includeTemperature,
+                                          boolean useTools) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"model\":").append(jsonString(cfg.model.trim()));
         if (includeTemperature) {
             sb.append(",\"temperature\":").append(formatTemp(cfg.temperature));
         }
         sb.append(",\"stream\":").append(stream);
+        if (useTools) {
+            sb.append(",\"tools\":").append(AiTools.toolsJson());
+            sb.append(",\"tool_choice\":\"auto\"");
+        }
         sb.append(",\"messages\":[");
         for (int i = 0; i < messages.size(); i++) {
             if (i > 0) sb.append(',');
             Msg m = messages.get(i);
             sb.append("{\"role\":").append(jsonString(m.role));
+            if ("tool".equals(m.role)) {
+                if (m.toolCallId != null && !m.toolCallId.isEmpty()) {
+                    sb.append(",\"tool_call_id\":").append(jsonString(m.toolCallId));
+                }
+                if (m.name != null && !m.name.isEmpty()) {
+                    sb.append(",\"name\":").append(jsonString(m.name));
+                }
+            }
             sb.append(",\"content\":").append(jsonString(m.content));
+            if (m.toolCallsJson != null && isJsonArray(m.toolCallsJson)) {
+                sb.append(",\"tool_calls\":").append(m.toolCallsJson);
+            }
             sb.append('}');
         }
         sb.append("]}");
         return sb.toString();
+    }
+
+    private static boolean isJsonArray(String s) {
+        try {
+            return Json.parse(s) instanceof List;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static String formatTemp(double t) {
@@ -298,19 +382,61 @@ public final class AiClient {
      */
     public static String chat(Config cfg, List<Msg> messages, DeltaListener listener)
             throws AiException {
+        return chatLadder(cfg, messages, listener, false).content;
+    }
+
+    /**
+     * Like {@link #chat} but tool-aware: with {@code useTools} the
+     * {@link AiTools} catalogue is sent and the result may carry tool calls
+     * (content can then be empty). Streaming tool_calls deltas are stitched
+     * back into whole calls. When the endpoint rejects tools with a 400
+     * naming tools/function, this throws an {@link AiException} with
+     * httpCode 400 and a message containing {@code TOOLS_UNSUPPORTED} so
+     * the caller can fall back to the text protocol
+     * ({@link AiTools#fallbackInstruction} + {@link AiTools#parseTextCalls})
+     * and retry with {@code useTools=false}. The parameter-downgrade ladder
+     * (drop temperature, then non-streamed) applies as in {@link #chat}.
+     */
+    public static ChatResult chatWithTools(Config cfg, List<Msg> messages,
+                                           boolean useTools,
+                                           DeltaListener listener)
+            throws AiException {
+        return chatLadder(cfg, messages, listener, useTools);
+    }
+
+    /** Marker prefix of the tools-unsupported error message. */
+    public static final String TOOLS_UNSUPPORTED = "TOOLS_UNSUPPORTED";
+
+    /** True when a 400 blames the tools/function fields themselves. */
+    public static boolean isToolsUnsupportedError(int httpCode, String errorText) {
+        if (httpCode != 400 || errorText == null) return false;
+        String t = errorText.toLowerCase(java.util.Locale.ROOT);
+        return t.contains("tool") || t.contains("function");
+    }
+
+    private static ChatResult chatLadder(Config cfg, List<Msg> messages,
+                                         DeltaListener listener, boolean useTools)
+            throws AiException {
         AiException last = null;
         boolean[][] attempts = {{true, true}, {true, false}, {false, false}};
         for (int i = 0; i < attempts.length; i++) {
             boolean stream = attempts[i][0];
             boolean temp = attempts[i][1];
             try {
-                String reply = chatOnce(cfg, messages, listener, stream, temp);
-                if (reply != null && !reply.trim().isEmpty()) return reply;
+                ChatResult result = chatOnce(cfg, messages, listener,
+                        stream, temp, useTools);
+                boolean hasContent = result.content != null
+                        && !result.content.trim().isEmpty();
+                if (hasContent || (useTools && result.hasToolCalls())) return result;
                 last = new AiException("接口返回了空回复（模型可能只输出了推理内容，"
                         + "或该网关的流式格式不兼容）", 0);
                 // Empty content: fall through to the next, plainer attempt.
             } catch (AiException e) {
                 last = e;
+                if (useTools && isToolsUnsupportedError(e.httpCode, e.getMessage())) {
+                    throw new AiException(TOOLS_UNSUPPORTED + "：该接口不支持工具调用（"
+                            + e.getMessage() + "）", 400);
+                }
                 boolean retryable = (e.httpCode == 400
                         && shouldRetryWithoutParams(e.getMessage()))
                         || (stream && e.httpCode == 0
@@ -332,9 +458,10 @@ public final class AiClient {
                 || t.contains("unrecognized") || t.contains("unknown parameter");
     }
 
-    private static String chatOnce(Config cfg, List<Msg> messages,
-                                   DeltaListener listener,
-                                   boolean stream, boolean includeTemperature)
+    private static ChatResult chatOnce(Config cfg, List<Msg> messages,
+                                       DeltaListener listener,
+                                       boolean stream, boolean includeTemperature,
+                                       boolean useTools)
             throws AiException {
         HttpURLConnection conn = null;
         try {
@@ -350,7 +477,8 @@ public final class AiClient {
             if (!key.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + key);
             }
-            byte[] body = buildRequestJson(cfg, messages, stream, includeTemperature)
+            byte[] body = buildRequestJson(cfg, messages, stream,
+                    includeTemperature, useTools)
                     .getBytes(StandardCharsets.UTF_8);
             OutputStream out = conn.getOutputStream();
             out.write(body);
@@ -363,12 +491,14 @@ public final class AiClient {
             }
             InputStream in = conn.getInputStream();
             if (stream) {
-                return readStreamOrJson(in, listener);
+                return readStreamOrJsonResult(in, listener);
             }
             String text = readAll(in, 2 * 1024 * 1024);
-            String reply = parseReply(text);
-            if (listener != null && !reply.isEmpty()) listener.onDelta(reply);
-            return reply;
+            ChatResult result = parseChatResult(text);
+            if (listener != null && !result.content.isEmpty()) {
+                listener.onDelta(result.content);
+            }
+            return result;
         } catch (AiException e) {
             throw e;
         } catch (IOException e) {
@@ -427,7 +557,14 @@ public final class AiClient {
      */
     private static String readStreamOrJson(InputStream in, DeltaListener listener)
             throws IOException, AiException {
+        return readStreamOrJsonResult(in, listener).content;
+    }
+
+    private static ChatResult readStreamOrJsonResult(InputStream in,
+                                                     DeltaListener listener)
+            throws IOException, AiException {
         StringBuilder full = new StringBuilder();
+        ToolCallAccumulator toolCalls = new ToolCallAccumulator();
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(in, StandardCharsets.UTF_8));
         String line;
@@ -454,17 +591,28 @@ public final class AiClient {
             if (d == null) continue;
             if (d.error != null) throw new AiException(d.error, 0);
             if (d.reasoning && listener != null) listener.onDelta("");
+            if (!d.toolCallDeltas.isEmpty()) {
+                toolCalls.add(d);
+                // Progress ping, same as reasoning: the model is working
+                // even though no displayable text arrived.
+                if (listener != null && d.content.isEmpty()) listener.onDelta("");
+            }
             if (!d.content.isEmpty()) {
                 full.append(d.content);
                 if (listener != null) listener.onDelta(d.content);
             }
         }
         if (!sawSse && plain.length() > 0) {
-            String reply = parseReply(plain.toString());
-            if (listener != null && !reply.isEmpty()) listener.onDelta(reply);
-            return reply;
+            ChatResult result = parseChatResult(plain.toString());
+            if (listener != null && !result.content.isEmpty()) {
+                listener.onDelta(result.content);
+            }
+            return result;
         }
-        return full.toString();
+        ChatResult result = new ChatResult();
+        result.content = full.toString();
+        result.toolCalls = toolCalls.calls();
+        return result;
     }
 
     /** Host-test hook for the stream reader; same path the app uses. */
@@ -473,11 +621,89 @@ public final class AiClient {
         return readStreamOrJson(in, listener);
     }
 
-    /** Parsed SSE delta: content text, reasoning-only flag, or an error. */
+    /** Host-test hook: streamed content + stitched tool calls. */
+    public static ChatResult readStreamResultForTest(InputStream in,
+                                                     DeltaListener listener)
+            throws IOException, AiException {
+        return readStreamOrJsonResult(in, listener);
+    }
+
+    /**
+     * Parsed SSE delta: content text, reasoning-only flag, tool-call
+     * fragments, or an error.
+     */
     public static final class StreamDelta {
         public String content = "";
         public boolean reasoning;
         public String error;
+        public List<ToolCallDelta> toolCallDeltas = new ArrayList<>();
+    }
+
+    /** One streamed tool_calls fragment; arguments arrive in pieces. */
+    public static final class ToolCallDelta {
+        public int index;
+        public String id = "";
+        public String name = "";
+        public String arguments = "";
+    }
+
+    /**
+     * Stitches streamed tool_calls fragments (keyed by their index) into
+     * whole calls: id/name are taken from whichever fragment carries them,
+     * argument fragments are concatenated in arrival order.
+     */
+    public static final class ToolCallAccumulator {
+        private final Map<Integer, AiTools.Call> byIndex = new LinkedHashMap<>();
+        private final Map<Integer, StringBuilder> argsByIndex = new LinkedHashMap<>();
+
+        public void add(StreamDelta delta) {
+            if (delta == null) return;
+            for (ToolCallDelta d : delta.toolCallDeltas) add(d);
+        }
+
+        public void add(ToolCallDelta d) {
+            if (d == null) return;
+            AiTools.Call call = byIndex.get(d.index);
+            if (call == null) {
+                call = new AiTools.Call("", "", "{}");
+                byIndex.put(d.index, call);
+                argsByIndex.put(d.index, new StringBuilder());
+            }
+            if (d.id != null && !d.id.isEmpty()
+                    && !call.id.equals(d.id) && !call.id.endsWith(d.id)) {
+                call.id = call.id + d.id;
+            }
+            if (d.name != null && !d.name.isEmpty()
+                    && !call.name.equals(d.name) && !call.name.endsWith(d.name)) {
+                call.name = call.name + d.name;
+            }
+            if (d.arguments != null) argsByIndex.get(d.index).append(d.arguments);
+        }
+
+        /** Whole calls in index order; nameless fragments are dropped. */
+        public List<AiTools.Call> calls() {
+            List<AiTools.Call> out = new ArrayList<>();
+            for (Map.Entry<Integer, AiTools.Call> e : byIndex.entrySet()) {
+                AiTools.Call call = e.getValue();
+                if (call.name == null || call.name.isEmpty()) continue;
+                String args = argsByIndex.get(e.getKey()).toString().trim();
+                call.argsJson = args.isEmpty() ? "{}" : args;
+                if (call.id == null || call.id.isEmpty()) {
+                    call.id = "call_" + e.getKey();
+                }
+                out.add(call);
+            }
+            return out;
+        }
+    }
+
+    /** Pure helper: fold a list of stream deltas into whole tool calls. */
+    public static List<AiTools.Call> accumulateToolCalls(List<StreamDelta> deltas) {
+        ToolCallAccumulator acc = new ToolCallAccumulator();
+        if (deltas != null) {
+            for (StreamDelta d : deltas) acc.add(d);
+        }
+        return acc.calls();
     }
 
     public static StreamDelta parseStreamDelta(String line) {
@@ -507,6 +733,11 @@ public final class AiClient {
                 out.content = (String) delta;
                 return out;
             }
+            Object toolCalls = dig(delta, "tool_calls");
+            if (!(toolCalls instanceof List)) {
+                toolCalls = dig(dig(first, "message"), "tool_calls");
+            }
+            out.toolCallDeltas = parseToolCallDeltas(toolCalls);
             String content = contentText(dig(delta, "content"));
             if (content == null) {
                 Object message = dig(first, "message");
@@ -523,10 +754,34 @@ public final class AiClient {
                 out.reasoning = true;
                 return out;
             }
-            return null;
+            return out.toolCallDeltas.isEmpty() ? null : out;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** delta.tool_calls array -> fragments; tolerant of missing fields. */
+    public static List<ToolCallDelta> parseToolCallDeltas(Object toolCalls) {
+        List<ToolCallDelta> out = new ArrayList<>();
+        if (!(toolCalls instanceof List)) return out;
+        List<?> list = (List<?>) toolCalls;
+        for (int i = 0; i < list.size(); i++) {
+            Object item = list.get(i);
+            if (!(item instanceof Map)) continue;
+            ToolCallDelta d = new ToolCallDelta();
+            Object index = dig(item, "index");
+            d.index = index instanceof Number ? ((Number) index).intValue() : i;
+            Object id = dig(item, "id");
+            if (id instanceof String) d.id = (String) id;
+            Object fn = dig(item, "function");
+            Object name = dig(fn, "name");
+            if (name instanceof String) d.name = (String) name;
+            Object args = dig(fn, "arguments");
+            if (args instanceof String) d.arguments = (String) args;
+            else if (args instanceof Map) d.arguments = AiTools.writeJson(args);
+            out.add(d);
+        }
+        return out;
     }
 
     /** content may be a string or an array of {type:"text",text:"..."} parts. */
@@ -584,6 +839,90 @@ public final class AiClient {
         }
         String err = extractErrorMessage(body);
         throw new AiException(err.isEmpty() ? "接口返回中没有回复内容" : err, 0);
+    }
+
+    /**
+     * Non-streamed chat/completions body -> content + tool calls. Accepts
+     * the standard {@code message.tool_calls} array (arguments as a JSON
+     * string or, from some gateways, an object) and the legacy
+     * {@code message.function_call}. Content may be empty when tool calls
+     * are present; neither present is an error, as in {@link #parseReply}.
+     */
+    public static ChatResult parseChatResult(String body) throws AiException {
+        if (body == null || body.trim().isEmpty()) {
+            throw new AiException("接口返回为空", 0);
+        }
+        Object root;
+        try {
+            root = Json.parse(body);
+        } catch (Exception e) {
+            throw new AiException("接口返回不是合法 JSON：" + truncate(body.trim(), 200), 0);
+        }
+        Object choices = dig(root, "choices");
+        if (choices instanceof List && !((List<?>) choices).isEmpty()) {
+            Object first = ((List<?>) choices).get(0);
+            Object message = dig(first, "message");
+            ChatResult result = new ChatResult();
+            String content = contentText(dig(message, "content"));
+            if (content == null) content = contentText(dig(first, "text"));
+            result.content = content == null ? "" : content;
+            result.toolCalls = parseToolCalls(dig(message, "tool_calls"));
+            if (result.toolCalls.isEmpty()) {
+                AiTools.Call legacy = parseLegacyFunctionCall(
+                        dig(message, "function_call"));
+                if (legacy != null) result.toolCalls.add(legacy);
+            }
+            if (!result.content.isEmpty() || result.hasToolCalls()) return result;
+            Object reasoning = dig(message, "reasoning_content");
+            if (reasoning instanceof String && !((String) reasoning).trim().isEmpty()) {
+                throw new AiException("接口返回了空回复（模型只输出了推理内容，"
+                        + "可换个模型或重试）", 0);
+            }
+        }
+        String err = extractErrorMessage(body);
+        throw new AiException(err.isEmpty() ? "接口返回中没有回复内容" : err, 0);
+    }
+
+    /** message.tool_calls array -> whole calls; nameless entries dropped. */
+    public static List<AiTools.Call> parseToolCalls(Object toolCalls) {
+        List<AiTools.Call> out = new ArrayList<>();
+        if (!(toolCalls instanceof List)) return out;
+        List<?> list = (List<?>) toolCalls;
+        for (int i = 0; i < list.size(); i++) {
+            Object item = list.get(i);
+            if (!(item instanceof Map)) continue;
+            Object fn = dig(item, "function");
+            Object name = dig(fn, "name");
+            if (!(name instanceof String) || ((String) name).trim().isEmpty()) {
+                continue;
+            }
+            Object id = dig(item, "id");
+            out.add(new AiTools.Call(
+                    id instanceof String && !((String) id).isEmpty()
+                            ? (String) id : "call_" + i,
+                    ((String) name).trim(),
+                    argumentsJson(dig(fn, "arguments"))));
+        }
+        return out;
+    }
+
+    private static AiTools.Call parseLegacyFunctionCall(Object fn) {
+        Object name = dig(fn, "name");
+        if (!(name instanceof String) || ((String) name).trim().isEmpty()) {
+            return null;
+        }
+        return new AiTools.Call("call_0", ((String) name).trim(),
+                argumentsJson(dig(fn, "arguments")));
+    }
+
+    /** arguments may be a JSON string, an object, or absent. */
+    private static String argumentsJson(Object args) {
+        if (args instanceof String) {
+            String s = ((String) args).trim();
+            return s.isEmpty() ? "{}" : s;
+        }
+        if (args instanceof Map) return AiTools.writeJson(args);
+        return "{}";
     }
 
     static Object dig(Object node, String key) {
