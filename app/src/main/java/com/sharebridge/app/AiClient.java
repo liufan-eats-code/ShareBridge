@@ -1,0 +1,567 @@
+/*
+ * ShareBridge - Android local-network file transfer
+ * Copyright (C) 2026 liufan-eats-code
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+package com.sharebridge.app;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * OpenAI-compatible chat client (POST {base}/chat/completions, Bearer auth).
+ *
+ * The request/response shaping is pure Java (including a small JSON reader,
+ * since host tests run against the android.jar stubs where org.json throws),
+ * so AiClientTest can cover it with mock payloads and no network. The API key
+ * is only ever placed in the Authorization header; it is never logged.
+ */
+public final class AiClient {
+    private AiClient() {}
+
+    public static final String DEFAULT_BASE = "https://api.openai.com/v1";
+    public static final String DEFAULT_MODEL = "gpt-4o-mini";
+    public static final double DEFAULT_TEMPERATURE = 0.7;
+
+    public static final class Config {
+        public String baseUrl = DEFAULT_BASE;
+        public String apiKey = "";
+        public String model = DEFAULT_MODEL;
+        public double temperature = DEFAULT_TEMPERATURE;
+
+        public boolean ready() {
+            return baseUrl != null && !baseUrl.trim().isEmpty()
+                    && apiKey != null && !apiKey.trim().isEmpty()
+                    && model != null && !model.trim().isEmpty();
+        }
+
+        /** Normalized endpoint; tolerates a trailing slash or a full path. */
+        public String endpoint() {
+            return endpointFor(baseUrl);
+        }
+    }
+
+    public static String endpointFor(String baseUrl) {
+        String b = baseUrl == null ? "" : baseUrl.trim();
+        while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        if (b.endsWith("/chat/completions")) return b;
+        return b + "/chat/completions";
+    }
+
+    /** One chat turn; role is "system", "user" or "assistant". */
+    public static final class Msg {
+        public final String role;
+        public final String content;
+        public Msg(String role, String content) {
+            this.role = role;
+            this.content = content == null ? "" : content;
+        }
+    }
+
+    public interface DeltaListener {
+        /** Called on the network thread with each streamed text chunk. */
+        void onDelta(String chunk);
+    }
+
+    public static final class AiException extends Exception {
+        public final int httpCode;
+        public AiException(String msg, int httpCode) {
+            super(msg);
+            this.httpCode = httpCode;
+        }
+    }
+
+    // ------------------------------------------------------------- requests
+
+    public static String buildRequestJson(Config cfg, List<Msg> messages, boolean stream) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"model\":").append(jsonString(cfg.model.trim()));
+        sb.append(",\"temperature\":").append(formatTemp(cfg.temperature));
+        sb.append(",\"stream\":").append(stream);
+        sb.append(",\"messages\":[");
+        for (int i = 0; i < messages.size(); i++) {
+            if (i > 0) sb.append(',');
+            Msg m = messages.get(i);
+            sb.append("{\"role\":").append(jsonString(m.role));
+            sb.append(",\"content\":").append(jsonString(m.content));
+            sb.append('}');
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    public static String formatTemp(double t) {
+        if (t < 0) t = 0;
+        if (t > 2) t = 2;
+        // Locale-independent, no trailing zeros beyond one decimal need.
+        String s = String.format(java.util.Locale.US, "%.2f", t);
+        while (s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s + "0";
+        return s;
+    }
+
+    public static String jsonString(String s) {
+        StringBuilder sb = new StringBuilder(s.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    /**
+     * Sends the conversation and returns the full reply text. When the server
+     * honours streaming, deltas are reported as they arrive; a server that
+     * answers with a plain JSON body instead is handled transparently.
+     */
+    public static String chat(Config cfg, List<Msg> messages, DeltaListener listener)
+            throws AiException {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(cfg.endpoint());
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(120000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Accept", "text/event-stream, application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + cfg.apiKey.trim());
+            byte[] body = buildRequestJson(cfg, messages, true)
+                    .getBytes(StandardCharsets.UTF_8);
+            OutputStream out = conn.getOutputStream();
+            out.write(body);
+            out.close();
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                String err = readAll(conn.getErrorStream(), 8192);
+                throw new AiException(httpErrorText(code, err), code);
+            }
+            String type = conn.getContentType();
+            InputStream in = conn.getInputStream();
+            if (type != null && type.contains("text/event-stream")) {
+                return readStream(in, listener);
+            }
+            String text = readAll(in, 2 * 1024 * 1024);
+            String reply = parseReply(text);
+            if (listener != null && !reply.isEmpty()) listener.onDelta(reply);
+            return reply;
+        } catch (AiException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new AiException("网络错误：" + friendlyIo(e), 0);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    static String friendlyIo(IOException e) {
+        String m = e.getMessage();
+        if (e instanceof java.net.SocketTimeoutException) return "请求超时，检查网络或接口地址";
+        if (e instanceof java.net.UnknownHostException) return "无法解析接口域名，检查 Base URL 与网络";
+        if (e instanceof javax.net.ssl.SSLException) return "TLS 握手失败，检查接口地址与证书";
+        return m == null ? e.getClass().getSimpleName() : m;
+    }
+
+    /** Human text for an HTTP failure; surfaces the provider's error message. */
+    public static String httpErrorText(int code, String body) {
+        String detail = extractErrorMessage(body);
+        String head;
+        switch (code) {
+            case 401: head = "鉴权失败（401），检查 API Key"; break;
+            case 403: head = "无权访问（403），检查 Key 权限或模型开通情况"; break;
+            case 404: head = "接口不存在（404），检查 Base URL 与模型名"; break;
+            case 429: head = "请求过频或额度不足（429）"; break;
+            default:
+                head = code >= 500 ? "服务商错误（" + code + "）" : "请求失败（" + code + "）";
+        }
+        return detail.isEmpty() ? head : head + "：" + detail;
+    }
+
+    public static String extractErrorMessage(String body) {
+        if (body == null || body.trim().isEmpty()) return "";
+        try {
+            Object root = Json.parse(body);
+            Object err = dig(root, "error");
+            if (err instanceof Map) {
+                Object msg = ((Map<?, ?>) err).get("message");
+                if (msg != null) return truncate(String.valueOf(msg), 300);
+            }
+            if (err instanceof String) return truncate((String) err, 300);
+            Object msg = dig(root, "message");
+            if (msg instanceof String) return truncate((String) msg, 300);
+        } catch (Exception ignored) { }
+        return truncate(body.trim(), 300);
+    }
+
+    private static String readStream(InputStream in, DeltaListener listener)
+            throws IOException, AiException {
+        StringBuilder full = new StringBuilder();
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8));
+        String line;
+        while ((line = reader.readLine()) != null) {
+            String delta = parseStreamLine(line);
+            if (delta == null) continue;
+            if (!delta.isEmpty()) {
+                full.append(delta);
+                if (listener != null) listener.onDelta(delta);
+            }
+        }
+        return full.toString();
+    }
+
+    /**
+     * One SSE line -> text delta, or null when the line carries no content
+     * (blank lines, comments, [DONE], role-only first chunks).
+     */
+    public static String parseStreamLine(String line) {
+        if (line == null) return null;
+        String s = line.trim();
+        if (!s.startsWith("data:")) return null;
+        s = s.substring(5).trim();
+        if (s.isEmpty() || "[DONE]".equals(s)) return null;
+        try {
+            Object root = Json.parse(s);
+            Object choices = dig(root, "choices");
+            if (!(choices instanceof List) || ((List<?>) choices).isEmpty()) return null;
+            Object first = ((List<?>) choices).get(0);
+            Object delta = dig(first, "delta");
+            Object content = dig(delta, "content");
+            if (content instanceof String) return (String) content;
+            // Some compatible servers stream message.content instead.
+            Object message = dig(first, "message");
+            Object mc = dig(message, "content");
+            return mc instanceof String ? (String) mc : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Non-streamed chat/completions body -> assistant text. */
+    public static String parseReply(String body) throws AiException {
+        if (body == null || body.trim().isEmpty()) {
+            throw new AiException("接口返回为空", 0);
+        }
+        Object root;
+        try {
+            root = Json.parse(body);
+        } catch (Exception e) {
+            throw new AiException("接口返回不是合法 JSON：" + truncate(body.trim(), 200), 0);
+        }
+        Object choices = dig(root, "choices");
+        if (choices instanceof List && !((List<?>) choices).isEmpty()) {
+            Object first = ((List<?>) choices).get(0);
+            Object message = dig(first, "message");
+            Object content = dig(message, "content");
+            if (content instanceof String) return (String) content;
+            Object text = dig(first, "text");
+            if (text instanceof String) return (String) text;
+        }
+        String err = extractErrorMessage(body);
+        throw new AiException(err.isEmpty() ? "接口返回中没有回复内容" : err, 0);
+    }
+
+    static Object dig(Object node, String key) {
+        if (node instanceof Map) return ((Map<?, ?>) node).get(key);
+        return null;
+    }
+
+    static String readAll(InputStream in, int cap) throws IOException {
+        if (in == null) return "";
+        StringBuilder sb = new StringBuilder();
+        BufferedReader reader = new BufferedReader(
+                new InputStreamReader(in, StandardCharsets.UTF_8));
+        char[] buf = new char[4096];
+        int n;
+        while ((n = reader.read(buf)) > 0) {
+            sb.append(buf, 0, n);
+            if (sb.length() >= cap) break;
+        }
+        reader.close();
+        return sb.toString();
+    }
+
+    public static String truncate(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    // ------------------------------------------------------- structured picks
+
+    /** AI file-finding answer: candidate indices into the list we sent. */
+    public static final class Picks {
+        public final List<Integer> indices = new ArrayList<>();
+        public String note = "";
+    }
+
+    /**
+     * Parses {"picks":[1,3],"note":"..."} from a reply that may be wrapped in
+     * markdown fences or prose. Out-of-range and duplicate indices are dropped.
+     */
+    public static Picks parsePicks(String reply, int candidateCount) {
+        Picks out = new Picks();
+        if (reply == null) return out;
+        String json = extractJsonObject(reply);
+        if (json == null) {
+            out.note = reply.trim();
+            return out;
+        }
+        try {
+            Object root = Json.parse(json);
+            Object picks = dig(root, "picks");
+            if (picks instanceof List) {
+                for (Object o : (List<?>) picks) {
+                    int idx = toIndex(o);
+                    if (idx >= 0 && idx < candidateCount
+                            && !out.indices.contains(idx)) {
+                        out.indices.add(idx);
+                    }
+                }
+            }
+            Object note = dig(root, "note");
+            if (note instanceof String) out.note = (String) note;
+        } catch (Exception e) {
+            out.note = reply.trim();
+        }
+        return out;
+    }
+
+    static int toIndex(Object o) {
+        if (o instanceof Number) return ((Number) o).intValue();
+        if (o instanceof String) {
+            try { return Integer.parseInt(((String) o).trim()); }
+            catch (NumberFormatException e) { return -1; }
+        }
+        return -1;
+    }
+
+    /** First balanced {...} block in the text, or null. */
+    public static String extractJsonObject(String text) {
+        int start = text.indexOf('{');
+        if (start < 0) return null;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') inString = false;
+                continue;
+            }
+            if (c == '"') inString = true;
+            else if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) return text.substring(start, i + 1);
+            }
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------ privacy
+
+    /** Masked key for display: sk-…wxyz, never the full secret. */
+    public static String maskKey(String key) {
+        if (key == null || key.trim().isEmpty()) return "未填写";
+        String k = key.trim();
+        if (k.length() <= 8) return "••••";
+        return k.substring(0, 3) + "…" + k.substring(k.length() - 4);
+    }
+
+    /**
+     * Truncates log text for sending to the AI and strips anything that looks
+     * like a credential. AppLog already redacts at write time; this is the
+     * second line of defence before text leaves the device.
+     */
+    public static String sanitizeForAi(String text, int maxChars) {
+        if (text == null) return "";
+        String s = text;
+        s = s.replaceAll("(?i)(authorization\\s*[:=]\\s*bearer\\s+)\\S+", "$1***");
+        s = s.replaceAll("(?i)(api[_-]?key\\s*[:=]\\s*)\\S+", "$1***");
+        s = s.replaceAll("sk-[A-Za-z0-9_\\-]{8,}", "sk-***");
+        s = s.replaceAll("(?i)(token\\s*[:=]\\s*)\\S+", "$1***");
+        s = s.replaceAll("(?i)(passphrase\\s*[:=]\\s*)\\S+", "$1***");
+        s = s.replaceAll("(?i)(password\\s*[:=]\\s*)\\S+", "$1***");
+        if (s.length() > maxChars) {
+            s = "…（前面已截断）\n" + s.substring(s.length() - maxChars);
+        }
+        return s;
+    }
+
+    // ------------------------------------------------------------- mini JSON
+
+    /** Minimal JSON reader: objects, arrays, strings, numbers, literals. */
+    static final class Json {
+        private final String s;
+        private int pos;
+
+        private Json(String s) { this.s = s; }
+
+        static Object parse(String text) {
+            Json j = new Json(text);
+            j.ws();
+            Object v = j.value();
+            j.ws();
+            if (j.pos != j.s.length()) throw new IllegalArgumentException("trailing data");
+            return v;
+        }
+
+        private void ws() {
+            while (pos < s.length() && s.charAt(pos) <= ' ') pos++;
+        }
+
+        private Object value() {
+            if (pos >= s.length()) throw new IllegalArgumentException("unexpected end");
+            char c = s.charAt(pos);
+            if (c == '{') return object();
+            if (c == '[') return array();
+            if (c == '"') return string();
+            if (c == 't') { expect("true"); return Boolean.TRUE; }
+            if (c == 'f') { expect("false"); return Boolean.FALSE; }
+            if (c == 'n') { expect("null"); return null; }
+            return number();
+        }
+
+        private void expect(String lit) {
+            if (!s.startsWith(lit, pos)) throw new IllegalArgumentException("bad literal");
+            pos += lit.length();
+        }
+
+        private Map<String, Object> object() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            pos++; // {
+            ws();
+            if (pos < s.length() && s.charAt(pos) == '}') { pos++; return map; }
+            while (true) {
+                ws();
+                String key = string();
+                ws();
+                if (pos >= s.length() || s.charAt(pos) != ':') {
+                    throw new IllegalArgumentException("expected :");
+                }
+                pos++;
+                ws();
+                map.put(key, value());
+                ws();
+                if (pos >= s.length()) throw new IllegalArgumentException("unterminated object");
+                char c = s.charAt(pos++);
+                if (c == '}') return map;
+                if (c != ',') throw new IllegalArgumentException("expected , or }");
+            }
+        }
+
+        private List<Object> array() {
+            List<Object> list = new ArrayList<>();
+            pos++; // [
+            ws();
+            if (pos < s.length() && s.charAt(pos) == ']') { pos++; return list; }
+            while (true) {
+                ws();
+                list.add(value());
+                ws();
+                if (pos >= s.length()) throw new IllegalArgumentException("unterminated array");
+                char c = s.charAt(pos++);
+                if (c == ']') return list;
+                if (c != ',') throw new IllegalArgumentException("expected , or ]");
+            }
+        }
+
+        private String string() {
+            if (pos >= s.length() || s.charAt(pos) != '"') {
+                throw new IllegalArgumentException("expected string");
+            }
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c != '\\') { sb.append(c); continue; }
+                if (pos >= s.length()) break;
+                char e = s.charAt(pos++);
+                switch (e) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'u':
+                        if (pos + 4 > s.length()) throw new IllegalArgumentException("bad \\u");
+                        int code = Integer.parseInt(s.substring(pos, pos + 4), 16);
+                        pos += 4;
+                        // Combine a surrogate pair when present.
+                        if (Character.isHighSurrogate((char) code)
+                                && pos + 6 <= s.length()
+                                && s.charAt(pos) == '\\' && s.charAt(pos + 1) == 'u') {
+                            int low = Integer.parseInt(s.substring(pos + 2, pos + 6), 16);
+                            if (Character.isLowSurrogate((char) low)) {
+                                pos += 6;
+                                sb.append((char) code).append((char) low);
+                                break;
+                            }
+                        }
+                        sb.append((char) code);
+                        break;
+                    default: throw new IllegalArgumentException("bad escape");
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private Number number() {
+            int start = pos;
+            while (pos < s.length() && "+-0123456789.eE".indexOf(s.charAt(pos)) >= 0) pos++;
+            if (start == pos) throw new IllegalArgumentException("bad value");
+            String num = s.substring(start, pos);
+            try {
+                if (num.indexOf('.') < 0 && num.indexOf('e') < 0 && num.indexOf('E') < 0) {
+                    return Long.parseLong(num);
+                }
+                return Double.parseDouble(num);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("bad number " + num);
+            }
+        }
+    }
+}

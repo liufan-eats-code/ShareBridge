@@ -96,6 +96,24 @@ receiver has no internet while joined to the hotspot.
   `ShareBridge-XXXX` or the custom SSID) from a killed process is
   detected on the send screen (privileged tiers) with a one-tap close.
 
+## AI assistant (optional, bring your own interface)
+
+A floating ball (draggable, edge-snapping, can be turned off in Settings)
+opens a compact chat window on every screen. It talks to an
+**OpenAI-compatible** `/chat/completions` endpoint that you configure in
+Settings → AI 助手 (Base URL, API key, model, temperature; streaming replies
+when the provider supports them, connection test included). The key is
+encrypted with an AndroidKeyStore AES-GCM key on Android 6+ and only ever
+shown masked; it is never logged.
+
+Quick actions: find a file to send by description (the AI ranks a local
+metadata index — names/types/sizes/dates/directories only, never file
+contents — and you tap to add candidates to the pending list), analyze the
+recent log, diagnose connection/speed problems, tidy the pending list, and
+recommend LAN vs Direct. Anything local (file index, log, status summary)
+is shown for confirmation before it is sent to your endpoint, and the AI
+cannot execute actions itself: it suggests, you confirm.
+
 ## Where received files go
 
 Resolution order, highest first:
@@ -154,6 +172,9 @@ app/src/main/java/com/sharebridge/app/
   Storage.java          save-path resolution, MediaStore export, permission checks
   MediaLibrary.java     media-picker pure logic: permissions, merge order, preview nav
   ZoomImageView.java    preview photo surface: pinch/drag/double-tap zoom, swipe
+  AiAssistant.java      floating-ball AI chat window + quick actions
+  AiClient.java         OpenAI-compatible client (streaming, pure-logic parsing)
+  AiKeyStore.java       AI settings; API key in AndroidKeyStore AES-GCM
   Source.java           file picking
   Fmt.java              byte/speed formatting and network address discovery
   Theme.java, Ui.java, ChoiceRow.java, DialView.java, SegmentBar.java

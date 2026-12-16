@@ -294,6 +294,9 @@ public class MainActivity extends Activity {
         }
     };
 
+    private AiAssistant aiAssistant;
+    /** Sources behind the AI file index, keyed by candidate id. */
+    private final Map<Integer, Source> aiIndexSources = new LinkedHashMap<>();
     private String deviceName;
     private String saveRoot;
     /** User-visible destination for the current receive (may differ from the writable temp dir). */
@@ -381,6 +384,8 @@ public class MainActivity extends Activity {
         refreshSaveRoot();
         registerShizukuListeners();
         buildShell();
+        aiAssistant = new AiAssistant(this, root, aiHost());
+        aiAssistant.attach();
         showHome();
         startDiscovery();
 
@@ -419,6 +424,10 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if (previewView != null) {
             closePreview();
+            return;
+        }
+        if (aiAssistant != null && aiAssistant.isWindowOpen()) {
+            aiAssistant.closeWindow();
             return;
         }
         super.onBackPressed();
@@ -2111,6 +2120,16 @@ public class MainActivity extends Activity {
         v.addView(rootCard());
 
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, "AI 助手", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, "悬浮球展开对话窗口，可帮你找要发送的文件、分析日志、排查连接。"
+                + "接口自配（OpenAI 及兼容接口），Key 加密保存在本机；"
+                + "本机信息发送前会先让你确认。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        v.addView(aiSettingsCard());
+
+        v.addView(Ui.spacer(this, 26));
         v.addView(Ui.text(this, "日志", 26, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 6));
         v.addView(Ui.text(this, "记录传输、配对、权限与热点的关键事件（不含配对码、令牌与热点密码），出问题时导出发给开发者排查。",
@@ -2128,6 +2147,417 @@ public class MainActivity extends Activity {
         v.addView(about);
 
         swap(v);
+    }
+
+    // ------------------------------------------------------------------ AI
+
+    private AiAssistant.Host aiHost() {
+        return new AiAssistant.Host() {
+            @Override public AiClient.Config aiConfig() {
+                return AiKeyStore.load(MainActivity.this);
+            }
+            @Override public boolean aiBallEnabled() {
+                return prefs.getBoolean("ai_ball_on", true);
+            }
+            @Override public void openAiSettings() { showSettings(); }
+            @Override public void buildFileIndex(AiAssistant.IndexCallback cb) {
+                buildAiFileIndex(cb);
+            }
+            @Override public boolean addCandidate(int id) {
+                Source src = aiIndexSources.get(id);
+                if (src == null) return false;
+                for (Source p : picked) {
+                    if (p.relPath().equals(src.relPath()) && p.size() == src.size()) {
+                        return false;
+                    }
+                }
+                picked.add(src);
+                AppLog.i("ai", "AI 候选加入待发送 " + src.name());
+                if ("send".equals(screen)) refreshFilesInline();
+                return true;
+            }
+            @Override public String contextSummary() { return aiContextSummary(); }
+            @Override public String recentLog() { return AppLog.readRecent(16000); }
+            @Override public List<AiAssistant.PickedInfo> pickedInfos() {
+                List<AiAssistant.PickedInfo> out = new ArrayList<>();
+                for (Source src : picked) {
+                    AiAssistant.PickedInfo info = new AiAssistant.PickedInfo();
+                    info.name = src.name();
+                    info.rel = src.relPath();
+                    info.size = src.size();
+                    out.add(info);
+                }
+                return out;
+            }
+            @Override public boolean removePicked(int index) {
+                if (index < 0 || index >= picked.size()) return false;
+                picked.remove(index);
+                if ("send".equals(screen)) refreshFilesInline();
+                return true;
+            }
+            @Override public void applySuggestion(String transport, String privilege) {
+                if ("direct".equals(transport)) {
+                    sendTransport = TransportMode.DIRECT;
+                    prefs.edit().putString("send_transport", "direct").apply();
+                    toast("发送方式已切到 Direct");
+                } else if ("lan".equals(transport)) {
+                    sendTransport = TransportMode.LAN;
+                    prefs.edit().putString("send_transport", "lan").apply();
+                    toast("发送方式已切到局域网");
+                }
+                if ("send".equals(screen)) showSend();
+            }
+            @Override public boolean confirmBeforeSend() {
+                return prefs.getBoolean("ai_confirm_send", true);
+            }
+            @Override public void setConfirmBeforeSend(boolean v) {
+                prefs.edit().putBoolean("ai_confirm_send", v).apply();
+            }
+        };
+    }
+
+    private String aiContextSummary() {
+        long total = 0;
+        for (Source src : picked) total += src.size();
+        String ip = Fmt.localIpv4();
+        return "发送权限=" + sendMode.label + "，接收权限=" + recvMode.label
+                + "，ADB来源=" + adbSource.label
+                + "\n发送方式=" + sendTransport.label + "，接收方式=" + recvTransport.label
+                + "\n本机IP=" + (ip == null ? "无（离线）" : ip)
+                + "，当前页面=" + screen
+                + "\n分享中=" + (share != null) + "，接收中=" + (pull != null)
+                + "\n待发送=" + picked.size() + " 个文件，共 " + Fmt.bytes(total)
+                + "\n设备=" + deviceName + "，Android " + Build.VERSION.RELEASE;
+    }
+
+    /**
+     * Metadata-only local index for AI file finding: recent media from
+     * MediaStore (only kinds already authorized) plus a shallow scan of
+     * common folders. Capped; content is never read.
+     */
+    private void buildAiFileIndex(final AiAssistant.IndexCallback cb) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<AiAssistant.Candidate> out = new ArrayList<>();
+                final Map<Integer, Source> sources = new LinkedHashMap<>();
+                StringBuilder note = new StringBuilder();
+                int id = 0;
+                try {
+                    MediaLibrary.VisualAccess access = visualAccess();
+                    if (access.canRead(MediaLibrary.Kind.PHOTO)) {
+                        id = aiIndexMedia(out, sources, id,
+                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "照片", 300);
+                    } else {
+                        note.append("未授权照片；");
+                    }
+                    if (access.canRead(MediaLibrary.Kind.VIDEO)) {
+                        id = aiIndexMedia(out, sources, id,
+                                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "视频", 300);
+                    } else {
+                        note.append("未授权视频；");
+                    }
+                    boolean audioOk = Build.VERSION.SDK_INT < 33
+                            ? permGranted("android.permission.READ_EXTERNAL_STORAGE")
+                            : permGranted("android.permission.READ_MEDIA_AUDIO");
+                    if (audioOk) {
+                        id = aiIndexMedia(out, sources, id,
+                                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "录音", 200);
+                    } else {
+                        note.append("未授权录音；");
+                    }
+                } catch (Exception e) {
+                    note.append("媒体索引失败；");
+                }
+                try {
+                    id = aiIndexFolders(out, sources, id);
+                } catch (Exception ignored) { }
+                final String fNote = note.toString();
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        aiIndexSources.clear();
+                        aiIndexSources.putAll(sources);
+                        cb.onIndex(out, fNote);
+                    }
+                });
+            }
+        }, "ai-index").start();
+    }
+
+    private int aiIndexMedia(List<AiAssistant.Candidate> out,
+                             Map<Integer, Source> sources, int id,
+                             Uri collection, String type, int limit) {
+        String[] cols = {
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.DATA,
+        };
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(collection, cols, null, null,
+                    MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            if (c == null) return id;
+            int idI = c.getColumnIndex(cols[0]);
+            int nameI = c.getColumnIndex(cols[1]);
+            int sizeI = c.getColumnIndex(cols[2]);
+            int dateI = c.getColumnIndex(cols[3]);
+            int dataI = c.getColumnIndex(cols[4]);
+            int n = 0;
+            while (c.moveToNext() && n < limit) {
+                String name = nameI >= 0 ? c.getString(nameI) : null;
+                if (name == null || name.isEmpty()) continue;
+                AiAssistant.Candidate cand = new AiAssistant.Candidate();
+                cand.id = id;
+                cand.name = name;
+                cand.type = type;
+                cand.size = sizeI >= 0 ? c.getLong(sizeI) : 0;
+                cand.dateMs = dateI >= 0 ? c.getLong(dateI) * 1000L : 0;
+                String data = dataI >= 0 ? c.getString(dataI) : null;
+                cand.dir = parentName(data);
+                Uri uri = ContentUris.withAppendedId(collection, c.getLong(idI));
+                Source src;
+                File f = data == null ? null : new File(data);
+                if (f != null && f.isFile() && f.canRead()) {
+                    src = new Source.FromFile(f, cand.dir + "/" + name, name);
+                } else {
+                    src = new Source.FromUri(getContentResolver(), uri, name,
+                            cand.size, name, cand.dateMs);
+                }
+                sources.put(id, src);
+                out.add(cand);
+                id++;
+                n++;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return id;
+    }
+
+    private int aiIndexFolders(List<AiAssistant.Candidate> out,
+                               Map<Integer, Source> sources, int id) {
+        File ext = android.os.Environment.getExternalStorageDirectory();
+        if (ext == null) return id;
+        String[] dirs = {"Download", "Documents", "DCIM", "Pictures", "Movies",
+                "Music", "Recordings", "MIUI/sound_recorder",
+                "Android/media/com.tencent.mm", "Tencent/MicroMsg/Download"};
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (AiAssistant.Candidate c : out) seen.add(c.name + "|" + c.size);
+        for (String d : dirs) {
+            id = aiScanDir(new File(ext, d), 2, out, sources, id, seen);
+            if (out.size() >= 1200) break;
+        }
+        return id;
+    }
+
+    private int aiScanDir(File dir, int depth, List<AiAssistant.Candidate> out,
+                          Map<Integer, Source> sources, int id,
+                          java.util.Set<String> seen) {
+        if (depth < 0 || out.size() >= 1200) return id;
+        File[] files;
+        try {
+            files = dir.listFiles();
+        } catch (Exception e) {
+            return id;
+        }
+        if (files == null) return id;
+        for (File f : files) {
+            if (out.size() >= 1200) break;
+            if (f.isDirectory()) {
+                id = aiScanDir(f, depth - 1, out, sources, id, seen);
+                continue;
+            }
+            if (!f.isFile() || f.length() == 0) continue;
+            String key = f.getName() + "|" + f.length();
+            if (!seen.add(key)) continue;
+            AiAssistant.Candidate cand = new AiAssistant.Candidate();
+            cand.id = id;
+            cand.name = f.getName();
+            cand.type = aiTypeOf(f.getName());
+            cand.size = f.length();
+            cand.dateMs = f.lastModified();
+            cand.dir = dir.getName();
+            sources.put(id, new Source.FromFile(f,
+                    cand.dir + "/" + cand.name, cand.name));
+            out.add(cand);
+            id++;
+        }
+        return id;
+    }
+
+    private static String parentName(String path) {
+        if (path == null) return "";
+        File parent = new File(path).getParentFile();
+        return parent == null ? "" : parent.getName();
+    }
+
+    private static String aiTypeOf(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png")
+                || n.endsWith(".webp") || n.endsWith(".gif") || n.endsWith(".heic")) return "照片";
+        if (n.endsWith(".mp4") || n.endsWith(".mov") || n.endsWith(".mkv")
+                || n.endsWith(".webm") || n.endsWith(".avi")) return "视频";
+        if (n.endsWith(".mp3") || n.endsWith(".m4a") || n.endsWith(".wav")
+                || n.endsWith(".aac") || n.endsWith(".amr") || n.endsWith(".ogg")) return "录音";
+        if (n.endsWith(".pdf") || n.endsWith(".doc") || n.endsWith(".docx")
+                || n.endsWith(".xls") || n.endsWith(".xlsx") || n.endsWith(".ppt")
+                || n.endsWith(".pptx") || n.endsWith(".txt") || n.endsWith(".md")) return "文档";
+        return "其他";
+    }
+
+    private EditText aiField(String hint, String value, boolean password) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(Theme.TEXT_MUTE);
+        e.setText(value);
+        e.setTextColor(Theme.TEXT);
+        e.setTextSize(13.5f);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_TEXT
+                | (password ? InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        : InputType.TYPE_TEXT_VARIATION_URI));
+        e.setBackground(Theme.roundStroke(this, Theme.BG, 12, Theme.LINE, 1));
+        int p = Theme.dp(this, 12);
+        e.setPadding(p, Theme.dp(this, 10), p, Theme.dp(this, 10));
+        return e;
+    }
+
+    private View aiSettingsCard() {
+        final AiClient.Config cfg = AiKeyStore.load(this);
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.text(this, "接口配置（OpenAI 兼容）", 15, Theme.TEXT, Theme.display()));
+        card.addView(Ui.spacer(this, 6));
+        card.addView(Ui.text(this,
+                "当前 Key：" + AiClient.maskKey(cfg.apiKey)
+                        + (AiKeyStore.usesKeyStore()
+                                ? "（AndroidKeyStore 加密保存）"
+                                : "（本机 Android 版本较低，Key 仅存应用私有目录）"),
+                11, Theme.TEXT_MUTE, Theme.body()));
+        card.addView(Ui.spacer(this, 12));
+        card.addView(Ui.label(this, "Base URL"));
+        card.addView(Ui.spacer(this, 6));
+        final EditText baseBox = aiField(AiClient.DEFAULT_BASE, cfg.baseUrl, false);
+        card.addView(baseBox);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.label(this, "API Key"));
+        card.addView(Ui.spacer(this, 6));
+        final EditText keyBox = aiField(cfg.apiKey.isEmpty() ? "sk-…" : "留空表示不修改",
+                "", true);
+        card.addView(keyBox);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.label(this, "模型"));
+        card.addView(Ui.spacer(this, 6));
+        final EditText modelBox = aiField(AiClient.DEFAULT_MODEL, cfg.model, false);
+        card.addView(modelBox);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.label(this, "温度（0–2）"));
+        card.addView(Ui.spacer(this, 6));
+        final EditText tempBox = aiField("0.7", String.valueOf(cfg.temperature), false);
+        tempBox.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        card.addView(tempBox);
+        card.addView(Ui.spacer(this, 14));
+
+        final TextView status = Ui.text(this, "", 11.5f, Theme.TEXT_DIM, Theme.body());
+        LinearLayout btns = Ui.row(this);
+        TextView save = Ui.button(this, "保存配置", Theme.ACCENT, 0xFFFFFFFF);
+        save.setTextSize(14);
+        save.setPadding(Theme.dp(this, 16), Theme.dp(this, 10),
+                Theme.dp(this, 16), Theme.dp(this, 10));
+        save.setOnClickListener(v -> {
+            AiClient.Config next = readAiForm(baseBox, keyBox, modelBox, tempBox, cfg);
+            AiKeyStore.save(this, next);
+            AppLog.i("ai", "AI 配置已保存 model=" + next.model
+                    + " host=" + next.baseUrl);
+            toast("AI 配置已保存");
+            showSettings();
+        });
+        Ui.press(save);
+        btns.addView(save);
+        btns.addView(Ui.hspacer(this, 10));
+        TextView test = Ui.ghost(this, "测试连接");
+        test.setOnClickListener(v -> {
+            final AiClient.Config next = readAiForm(baseBox, keyBox, modelBox, tempBox, cfg);
+            if (!next.ready()) {
+                status.setText("先填好 Base URL、API Key 和模型名。");
+                status.setTextColor(Theme.AMBER);
+                return;
+            }
+            status.setText("正在测试…");
+            status.setTextColor(Theme.TEXT_DIM);
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        List<AiClient.Msg> msgs = new ArrayList<>();
+                        msgs.add(new AiClient.Msg("user", "回复 OK"));
+                        String reply = AiClient.chat(next, msgs, null);
+                        ui.post(() -> {
+                            status.setText("连接成功，模型回复：" + AiClient.truncate(reply.trim(), 60));
+                            status.setTextColor(Theme.GREEN);
+                        });
+                    } catch (AiClient.AiException e) {
+                        ui.post(() -> {
+                            status.setText("连接失败：" + e.getMessage());
+                            status.setTextColor(Theme.RED);
+                        });
+                    }
+                }
+            }, "ai-test").start();
+        });
+        btns.addView(test);
+        card.addView(btns);
+        card.addView(Ui.spacer(this, 8));
+        card.addView(status);
+        card.addView(Ui.spacer(this, 6));
+        card.addView(Ui.text(this,
+                "支持 OpenAI 及兼容 /chat/completions 的接口（如 DeepSeek、通义、本地网关），"
+                        + "改 Base URL 与模型名即可。日志不记录 Key。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        card.addView(Ui.spacer(this, 14));
+
+        final java.util.concurrent.atomic.AtomicBoolean ballOn =
+                new java.util.concurrent.atomic.AtomicBoolean(
+                        prefs.getBoolean("ai_ball_on", true));
+        card.addView(toggleRow("显示 AI 悬浮球", "所有页面右下角圆球，可拖动吸附边缘",
+                ballOn.get(), ballOn, new Runnable() {
+                    @Override public void run() {
+                        prefs.edit().putBoolean("ai_ball_on", ballOn.get()).apply();
+                        if (aiAssistant != null) aiAssistant.refreshVisibility();
+                    }
+                }));
+        card.addView(Ui.spacer(this, 12));
+        final java.util.concurrent.atomic.AtomicBoolean confirmOn =
+                new java.util.concurrent.atomic.AtomicBoolean(
+                        prefs.getBoolean("ai_confirm_send", true));
+        card.addView(toggleRow("发送本机信息前确认",
+                "文件索引、日志、状态摘要发给 AI 前先弹窗确认",
+                confirmOn.get(), confirmOn, new Runnable() {
+                    @Override public void run() {
+                        prefs.edit().putBoolean("ai_confirm_send", confirmOn.get()).apply();
+                    }
+                }));
+        return card;
+    }
+
+    private AiClient.Config readAiForm(EditText baseBox, EditText keyBox,
+                                       EditText modelBox, EditText tempBox,
+                                       AiClient.Config current) {
+        AiClient.Config next = new AiClient.Config();
+        String base = baseBox.getText().toString().trim();
+        next.baseUrl = base.isEmpty() ? AiClient.DEFAULT_BASE : base;
+        String key = keyBox.getText().toString().trim();
+        next.apiKey = key.isEmpty() ? current.apiKey : key;
+        String model = modelBox.getText().toString().trim();
+        next.model = model.isEmpty() ? AiClient.DEFAULT_MODEL : model;
+        try {
+            next.temperature = Math.max(0, Math.min(2,
+                    Double.parseDouble(tempBox.getText().toString().trim())));
+        } catch (Exception e) {
+            next.temperature = AiClient.DEFAULT_TEMPERATURE;
+        }
+        return next;
     }
 
     // ------------------------------------------------------------------ logs

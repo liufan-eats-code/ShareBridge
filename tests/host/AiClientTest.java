@@ -1,0 +1,158 @@
+import com.sharebridge.app.AiAssistant;
+import com.sharebridge.app.AiClient;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/** Host tests for AI client pure logic with mock payloads. No network. */
+public final class AiClientTest {
+    private static int checks;
+    private static int failures;
+
+    private static void check(boolean cond, String name) {
+        checks++;
+        if (!cond) {
+            failures++;
+            System.out.println("FAIL: " + name);
+        }
+    }
+
+    private static void eq(Object want, Object got, String name) {
+        check(want == null ? got == null : want.equals(got),
+                name + " (want=" + want + " got=" + got + ")");
+    }
+
+    private static AiAssistant.Candidate cand(String name, String type,
+                                              String dir, long dateMs) {
+        AiAssistant.Candidate c = new AiAssistant.Candidate();
+        c.name = name;
+        c.type = type;
+        c.dir = dir;
+        c.dateMs = dateMs;
+        c.size = 1024;
+        return c;
+    }
+
+    public static void main(String[] args) throws Exception {
+        // Endpoint normalization.
+        eq("https://api.openai.com/v1/chat/completions",
+                AiClient.endpointFor("https://api.openai.com/v1"), "endpoint plain");
+        eq("https://api.openai.com/v1/chat/completions",
+                AiClient.endpointFor("https://api.openai.com/v1/"), "endpoint slash");
+        eq("https://x.example/v1/chat/completions",
+                AiClient.endpointFor("https://x.example/v1/chat/completions"),
+                "endpoint full path kept");
+
+        // Request construction + escaping round-trip through the mini parser.
+        AiClient.Config cfg = new AiClient.Config();
+        cfg.model = "gpt-4o-mini";
+        cfg.temperature = 0.7;
+        List<AiClient.Msg> msgs = Arrays.asList(
+                new AiClient.Msg("system", "你是助手"),
+                new AiClient.Msg("user", "找 \"视频\"\n第二行"));
+        String req = AiClient.buildRequestJson(cfg, msgs, true);
+        check(req.contains("\"model\":\"gpt-4o-mini\""), "req model");
+        check(req.contains("\"temperature\":0.7"), "req temp");
+        check(req.contains("\"stream\":true"), "req stream");
+        check(req.contains("\\\"视频\\\""), "req quote escaped");
+        check(req.contains("\\n第二行"), "req newline escaped");
+        check(!req.contains("apiKey") && !req.contains("Authorization"),
+                "req carries no key");
+
+        // Temperature clamping/formatting.
+        eq("0.0", AiClient.formatTemp(-1), "temp clamp low");
+        eq("2.0", AiClient.formatTemp(9), "temp clamp high");
+        eq("0.25", AiClient.formatTemp(0.25), "temp two decimals");
+
+        // Non-streamed reply parsing.
+        eq("你好", AiClient.parseReply(
+                "{\"choices\":[{\"message\":{\"role\":\"assistant\","
+                        + "\"content\":\"你好\"}}]}"), "parse reply");
+        eq("纯文本", AiClient.parseReply(
+                "{\"choices\":[{\"text\":\"纯文本\"}]}"), "parse text fallback");
+        boolean threw = false;
+        try {
+            AiClient.parseReply("{\"error\":{\"message\":\"bad key\"}}");
+        } catch (AiClient.AiException e) {
+            threw = e.getMessage().contains("bad key");
+        }
+        check(threw, "parse error body surfaces message");
+        threw = false;
+        try {
+            AiClient.parseReply("not json");
+        } catch (AiClient.AiException e) {
+            threw = true;
+        }
+        check(threw, "parse garbage throws");
+
+        // SSE delta parsing.
+        eq("你", AiClient.parseStreamLine(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}"), "sse delta");
+        eq(null, AiClient.parseStreamLine("data: [DONE]"), "sse done");
+        eq(null, AiClient.parseStreamLine(""), "sse blank");
+        eq(null, AiClient.parseStreamLine(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}"),
+                "sse role only");
+        eq("好", AiClient.parseStreamLine(
+                "data:{\"choices\":[{\"message\":{\"content\":\"好\"}}]}"),
+                "sse message fallback");
+
+        // Error text.
+        check(AiClient.httpErrorText(401, "{\"error\":{\"message\":\"Incorrect API key\"}}")
+                .contains("401"), "401 text");
+        check(AiClient.httpErrorText(429, "").contains("429"), "429 text");
+        eq("oops", AiClient.extractErrorMessage("{\"error\":\"oops\"}"), "error string");
+
+        // Structured picks, incl. markdown fences, dupes and out-of-range.
+        AiClient.Picks p = AiClient.parsePicks(
+                "```json\n{\"picks\":[2,0,2,99,-1],\"note\":\"最近的视频\"}\n```", 5);
+        eq("[2, 0]", p.indices.toString(), "picks dedup/range");
+        eq("最近的视频", p.note, "picks note");
+        AiClient.Picks p2 = AiClient.parsePicks("没有合适的", 5);
+        check(p2.indices.isEmpty() && p2.note.contains("没有"), "picks prose fallback");
+        AiClient.Picks p3 = AiClient.parsePicks(
+                "结果如下 {\"picks\":[\"1\"],\"note\":\"x {嵌套}\"} 谢谢", 5);
+        eq("[1]", p3.indices.toString(), "picks string index + nested braces");
+
+        // Key masking.
+        eq("未填写", AiClient.maskKey(""), "mask empty");
+        eq("••••", AiClient.maskKey("short"), "mask short");
+        eq("sk-…wxyz", AiClient.maskKey("sk-1234567890wxyz"), "mask long");
+
+        // Log sanitizing: credentials stripped, tail kept.
+        String dirty = "Authorization: Bearer abc.def\napi_key=sk-1234567890abcdef\n"
+                + "token=zzz passphrase: hunter2 password=secret\nnormal line";
+        String clean = AiClient.sanitizeForAi(dirty, 10000);
+        check(!clean.contains("abc.def"), "sanitize bearer");
+        check(!clean.contains("sk-1234567890abcdef"), "sanitize sk key");
+        check(!clean.contains("hunter2") && !clean.contains("secret"),
+                "sanitize passwords");
+        check(clean.contains("normal line"), "sanitize keeps content");
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 5000; i++) big.append('x');
+        big.append("TAIL");
+        String cut = AiClient.sanitizeForAi(big.toString(), 100);
+        check(cut.endsWith("TAIL") && cut.length() < 200, "sanitize truncates head");
+
+        // Coarse file ranking: type + time + dir words win.
+        long now = System.currentTimeMillis();
+        List<AiAssistant.Candidate> entries = new ArrayList<>(Arrays.asList(
+                cand("IMG_0001.jpg", "照片", "DCIM", now - 86400000L),
+                cand("VID_2024.mp4", "视频", "DCIM", now - 5 * 86400000L),
+                cand("report.pdf", "文档", "Download", now - 86400000L),
+                cand("weixin_video.mp4", "视频", "MicroMsg", now - 3600000L)));
+        List<AiAssistant.Candidate> top =
+                AiAssistant.coarseFilter(entries, "上周拍的视频", 2);
+        eq("VID_2024.mp4", top.get(0).name, "coarse last-week video first");
+        List<AiAssistant.Candidate> top2 =
+                AiAssistant.coarseFilter(entries, "微信下载的那个 PDF", 2);
+        eq("report.pdf", top2.get(0).name, "coarse pdf first");
+        check(AiAssistant.looksLikeFind("帮我找上周的视频"), "find intent");
+        check(!AiAssistant.looksLikeFind("Direct 和局域网哪个好"), "chat intent");
+
+        System.out.println("AiClientTest: " + checks + " checks, "
+                + failures + " failures");
+        if (failures > 0) System.exit(1);
+    }
+}
