@@ -102,7 +102,10 @@ A floating ball (draggable, edge-snapping, can be turned off in Settings)
 opens a compact chat window on every screen. It talks to an
 **OpenAI-compatible** `/chat/completions` endpoint that you configure in
 Settings → AI 助手 (Base URL, API key, model, temperature; streaming replies
-when the provider supports them, connection test included). The key is
+when the provider supports them, connection test included). The 拉取模型
+button next to the model field fetches `GET {base}/models` from your endpoint
+and lets you search and tap a model instead of typing its name; manual entry
+still works when a provider does not expose `/models`. The key is
 encrypted with an AndroidKeyStore AES-GCM key on Android 6+ and only ever
 shown masked; it is never logged.
 

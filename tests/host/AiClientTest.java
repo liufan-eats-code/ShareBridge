@@ -151,6 +151,64 @@ public final class AiClientTest {
         check(AiAssistant.looksLikeFind("帮我找上周的视频"), "find intent");
         check(!AiAssistant.looksLikeFind("Direct 和局域网哪个好"), "chat intent");
 
+        // Models endpoint joining: every common Base URL tail.
+        eq("https://api.openai.com/v1/models",
+                AiClient.modelsEndpointFor("https://api.openai.com/v1"), "models plain v1");
+        eq("https://api.openai.com/v1/models",
+                AiClient.modelsEndpointFor("https://api.openai.com/v1/"), "models slash");
+        eq("https://api.openai.com/v1/models",
+                AiClient.modelsEndpointFor("https://api.openai.com/v1//"), "models double slash");
+        eq("https://api.openai.com/v1/models",
+                AiClient.modelsEndpointFor("https://api.openai.com/v1/chat/completions"),
+                "models from full chat path");
+        eq("https://api.openai.com/v1/models",
+                AiClient.modelsEndpointFor("https://api.openai.com/v1/models"),
+                "models already models");
+        eq("http://192.168.1.5:11434/v1/models",
+                AiClient.modelsEndpointFor("http://192.168.1.5:11434/v1"), "models local gateway");
+        eq("https://x.example/models",
+                AiClient.modelsEndpointFor("https://x.example"), "models host root");
+        eq("https://x.example/models",
+                AiClient.modelsEndpointFor("  https://x.example/  "), "models trimmed");
+
+        // Models parsing: standard OpenAI shape, dedup, junk entries dropped.
+        List<String> models = AiClient.parseModels(
+                "{\"object\":\"list\",\"data\":["
+                        + "{\"id\":\"gpt-4o\",\"object\":\"model\"},"
+                        + "{\"id\":\"gpt-4o-mini\"},{\"id\":\"gpt-4o\"},"
+                        + "{\"object\":\"model\"},{\"id\":\"\"},{\"id\":123},"
+                        + "{\"name\":\"llama3.1\"},\"qwen2.5\"]}");
+        eq("[gpt-4o, gpt-4o-mini, llama3.1, qwen2.5]", models.toString(),
+                "models parse standard");
+        check(AiClient.parseModels("{\"data\":[]}").isEmpty(), "models empty list");
+        check(AiClient.parseModels("").isEmpty(), "models empty body");
+        eq("[a, b]", AiClient.parseModels("{\"models\":[{\"id\":\"a\"},{\"id\":\"b\"}]}")
+                .toString(), "models fallback field");
+        threw = false;
+        try { AiClient.parseModels("<html>not json</html>"); }
+        catch (AiClient.AiException e) { threw = e.getMessage().contains("JSON"); }
+        check(threw, "models non-json errors");
+        threw = false;
+        try { AiClient.parseModels("{\"error\":{\"message\":\"bad key\"}}"); }
+        catch (AiClient.AiException e) { threw = e.getMessage().contains("bad key"); }
+        check(threw, "models error payload surfaces");
+        threw = false;
+        try { AiClient.parseModels("{\"object\":\"list\"}"); }
+        catch (AiClient.AiException e) { threw = e.getMessage().contains("data"); }
+        check(threw, "models missing data errors");
+
+        // Models HTTP error text + picker search filter.
+        check(AiClient.modelsHttpErrorText(404, "", false).contains("不支持"),
+                "models 404 unsupported");
+        check(AiClient.modelsHttpErrorText(401, "", true).contains("先填写 Key"),
+                "models 401 keyless hints key");
+        check(AiClient.modelsHttpErrorText(401, "", false).contains("检查 API Key"),
+                "models 401 with key");
+        eq("[gpt-4o, gpt-4o-mini]",
+                AiClient.filterModels(models, "GPT-4O").toString(), "models filter case");
+        eq(4, AiClient.filterModels(models, " ").size(), "models filter blank all");
+        check(AiClient.filterModels(models, "zzz").isEmpty(), "models filter none");
+
         System.out.println("AiClientTest: " + checks + " checks, "
                 + failures + " failures");
         if (failures > 0) System.exit(1);

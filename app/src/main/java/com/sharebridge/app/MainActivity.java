@@ -2447,20 +2447,72 @@ public class MainActivity extends Activity {
                 "", true);
         card.addView(keyBox);
         card.addView(Ui.spacer(this, 10));
-        card.addView(Ui.label(this, "模型"));
-        card.addView(Ui.spacer(this, 6));
-        final EditText modelBox = aiField(AiClient.DEFAULT_MODEL, cfg.model, false);
-        card.addView(modelBox);
-        card.addView(Ui.spacer(this, 10));
-        card.addView(Ui.label(this, "温度（0–2）"));
-        card.addView(Ui.spacer(this, 6));
         final EditText tempBox = aiField("0.7", String.valueOf(cfg.temperature), false);
         tempBox.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        card.addView(Ui.label(this, "模型"));
+        card.addView(Ui.spacer(this, 6));
+        final TextView status = Ui.text(this, "", 11.5f, Theme.TEXT_DIM, Theme.body());
+        final EditText modelBox = aiField(AiClient.DEFAULT_MODEL, cfg.model, false);
+        LinearLayout modelRow = Ui.row(this);
+        modelRow.addView(modelBox, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        modelRow.addView(Ui.hspacer(this, 10));
+        final TextView fetchModels = Ui.ghost(this, "拉取模型");
+        fetchModels.setOnClickListener(v -> {
+            final AiClient.Config next =
+                    readAiForm(baseBox, keyBox, modelBox, tempBox, cfg);
+            fetchModels.setEnabled(false);
+            fetchModels.setAlpha(0.55f);
+            fetchModels.setText("拉取中…");
+            status.setText(next.apiKey.trim().isEmpty()
+                    ? "未填 API Key，先尝试无鉴权拉取模型列表…"
+                    : "正在从接口拉取模型列表…");
+            status.setTextColor(Theme.TEXT_DIM);
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        final List<String> models = AiClient.fetchModels(next);
+                        ui.post(() -> {
+                            fetchModels.setEnabled(true);
+                            fetchModels.setAlpha(1f);
+                            fetchModels.setText("拉取模型");
+                            if (models.isEmpty()) {
+                                status.setText("接口返回的模型列表为空，可手动填写模型名。");
+                                status.setTextColor(Theme.AMBER);
+                                return;
+                            }
+                            status.setText("已拉取 " + models.size()
+                                    + " 个模型，点选一个填入。");
+                            status.setTextColor(Theme.GREEN);
+                            AppLog.i("ai", "拉取模型列表成功 count=" + models.size()
+                                    + " host=" + next.baseUrl);
+                            showModelPicker(models, modelBox, baseBox, keyBox,
+                                    tempBox, cfg, status);
+                        });
+                    } catch (AiClient.AiException e) {
+                        final String msg = AiClient.sanitizeForAi(e.getMessage(), 300);
+                        ui.post(() -> {
+                            fetchModels.setEnabled(true);
+                            fetchModels.setAlpha(1f);
+                            fetchModels.setText("拉取模型");
+                            status.setText("拉取失败：" + msg + "。仍可手动填写模型名。");
+                            status.setTextColor(Theme.RED);
+                            AppLog.w("ai", "拉取模型列表失败：" + msg);
+                        });
+                    }
+                }
+            }, "ai-models").start();
+        });
+        Ui.press(fetchModels);
+        modelRow.addView(fetchModels);
+        card.addView(modelRow);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.label(this, "温度（0–2）"));
+        card.addView(Ui.spacer(this, 6));
         card.addView(tempBox);
         card.addView(Ui.spacer(this, 14));
 
-        final TextView status = Ui.text(this, "", 11.5f, Theme.TEXT_DIM, Theme.body());
         LinearLayout btns = Ui.row(this);
         TextView save = Ui.button(this, "保存配置", Theme.ACCENT, 0xFFFFFFFF);
         save.setTextSize(14);
@@ -2558,6 +2610,97 @@ public class MainActivity extends Activity {
             next.temperature = AiClient.DEFAULT_TEMPERATURE;
         }
         return next;
+    }
+
+    /** Searchable model list from GET /models; tapping fills and saves. */
+    private void showModelPicker(final List<String> models,
+                                 final EditText modelBox, final EditText baseBox,
+                                 final EditText keyBox, final EditText tempBox,
+                                 final AiClient.Config cfg, final TextView status) {
+        final String current = modelBox.getText().toString().trim();
+        LinearLayout root = Ui.column(this);
+        int pad = Theme.dp(this, 18);
+        root.setPadding(pad, Theme.dp(this, 8), pad, 0);
+        final EditText search = aiField("搜索模型…", "", false);
+        root.addView(search);
+        root.addView(Ui.spacer(this, 8));
+        final TextView count = Ui.text(this, "", 11, Theme.TEXT_MUTE, Theme.body());
+        root.addView(count);
+        root.addView(Ui.spacer(this, 6));
+        ScrollView scroll = new ScrollView(this);
+        final LinearLayout list = Ui.column(this);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Theme.dp(this, 360)));
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("选择模型（共 " + models.size() + " 个）")
+                .setView(root)
+                .setNegativeButton("取消", null)
+                .create();
+
+        final Runnable render = new Runnable() {
+            @Override public void run() {
+                List<String> shown = AiClient.filterModels(
+                        models, search.getText().toString());
+                count.setText(shown.size() == models.size()
+                        ? "点选一个模型填入并保存"
+                        : "匹配 " + shown.size() + " 个");
+                list.removeAllViews();
+                if (shown.isEmpty()) {
+                    list.addView(Ui.text(MainActivity.this,
+                            "没有匹配的模型，换个关键词或手动填写。",
+                            12, Theme.TEXT_DIM, Theme.body()));
+                    return;
+                }
+                int cap = Math.min(shown.size(), 200);
+                for (int i = 0; i < cap; i++) {
+                    final String id = shown.get(i);
+                    boolean isCurrent = id.equals(current);
+                    TextView row = Ui.text(MainActivity.this,
+                            (isCurrent ? "● " : "") + id
+                                    + (isCurrent ? "（当前）" : ""),
+                            13.5f, isCurrent ? Theme.ACCENT_DEEP : Theme.TEXT,
+                            Theme.mono());
+                    row.setPadding(Theme.dp(MainActivity.this, 10),
+                            Theme.dp(MainActivity.this, 11),
+                            Theme.dp(MainActivity.this, 10),
+                            Theme.dp(MainActivity.this, 11));
+                    row.setBackground(Theme.roundStroke(MainActivity.this,
+                            isCurrent ? Theme.ACCENT_DIM : Theme.BG, 10,
+                            Theme.LINE_SOFT, 1));
+                    row.setClickable(true);
+                    row.setOnClickListener(v -> {
+                        modelBox.setText(id);
+                        modelBox.setSelection(id.length());
+                        AiClient.Config next =
+                                readAiForm(baseBox, keyBox, modelBox, tempBox, cfg);
+                        AiKeyStore.save(MainActivity.this, next);
+                        AppLog.i("ai", "已选择模型 model=" + id);
+                        status.setText("已选择模型 " + id + " 并保存配置。");
+                        status.setTextColor(Theme.GREEN);
+                        toast("已选择模型 " + id);
+                        dialog.dismiss();
+                    });
+                    list.addView(row);
+                    list.addView(Ui.spacer(MainActivity.this, 6));
+                }
+                if (shown.size() > cap) {
+                    list.addView(Ui.text(MainActivity.this,
+                            "还有 " + (shown.size() - cap) + " 个，输入关键词缩小范围。",
+                            11, Theme.TEXT_MUTE, Theme.body()));
+                }
+            }
+        };
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                render.run();
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        render.run();
+        dialog.show();
     }
 
     // ------------------------------------------------------------------ logs

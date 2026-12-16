@@ -70,6 +70,136 @@ public final class AiClient {
         return b + "/chat/completions";
     }
 
+    /**
+     * GET {base}/models endpoint. Tolerates trailing slashes and a Base URL
+     * pasted as the full chat endpoint; never yields //models or /v1/v1/models
+     * for the usual ".../v1" base.
+     */
+    public static String modelsEndpointFor(String baseUrl) {
+        String b = baseUrl == null ? "" : baseUrl.trim();
+        while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        if (b.endsWith("/chat/completions")) {
+            b = b.substring(0, b.length() - "/chat/completions".length());
+            while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
+        }
+        if (b.endsWith("/models")) return b;
+        return b + "/models";
+    }
+
+    /**
+     * Fetches the provider's model ids via GET {base}/models. The key is sent
+     * only as the Bearer header and only when present, so keyless local
+     * gateways can still list models. 15s connect/read timeouts.
+     */
+    public static List<String> fetchModels(Config cfg) throws AiException {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(modelsEndpointFor(cfg.baseUrl));
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("Accept", "application/json");
+            String key = cfg.apiKey == null ? "" : cfg.apiKey.trim();
+            if (!key.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + key);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                String err = readAll(conn.getErrorStream(), 8192);
+                throw new AiException(modelsHttpErrorText(code, err, key.isEmpty()), code);
+            }
+            return parseModels(readAll(conn.getInputStream(), 4 * 1024 * 1024));
+        } catch (AiException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new AiException("网络错误：" + friendlyIo(e), 0);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** Human text for a /models failure, with the manual-entry way out. */
+    public static String modelsHttpErrorText(int code, String body, boolean keyless) {
+        String detail = extractErrorMessage(body);
+        String head;
+        switch (code) {
+            case 401:
+                head = keyless
+                        ? "鉴权失败（401），该接口需要 API Key，先填写 Key 再拉取"
+                        : "鉴权失败（401），检查 API Key";
+                break;
+            case 403: head = "无权访问（403），检查 Key 权限"; break;
+            case 404:
+            case 405:
+                head = "该接口不支持拉取模型列表（" + code
+                        + "），检查 Base URL，或手动填写模型名";
+                break;
+            case 429: head = "请求过频或额度不足（429）"; break;
+            default:
+                head = code >= 500 ? "服务商错误（" + code + "）"
+                        : "拉取失败（" + code + "）";
+        }
+        return detail.isEmpty() ? head : head + "：" + detail;
+    }
+
+    /**
+     * OpenAI-style {"data":[{"id":"..."}]} -> model ids, order preserved,
+     * duplicates and entries without a usable id dropped. A top-level
+     * "models" array (some gateways) is accepted too. Empty data yields an
+     * empty list; a non-JSON body is an error.
+     */
+    public static List<String> parseModels(String body) throws AiException {
+        List<String> out = new ArrayList<>();
+        if (body == null || body.trim().isEmpty()) return out;
+        Object root;
+        try {
+            root = Json.parse(body);
+        } catch (Exception e) {
+            throw new AiException("接口返回不是合法 JSON，无法拉取模型列表："
+                    + truncate(body.trim(), 200), 0);
+        }
+        Object data = dig(root, "data");
+        if (!(data instanceof List)) data = dig(root, "models");
+        if (data instanceof List) {
+            for (Object item : (List<?>) data) {
+                String id = null;
+                if (item instanceof Map) {
+                    Object v = ((Map<?, ?>) item).get("id");
+                    if (!(v instanceof String)) v = ((Map<?, ?>) item).get("name");
+                    if (v instanceof String) id = (String) v;
+                } else if (item instanceof String) {
+                    id = (String) item;
+                }
+                if (id != null) {
+                    id = id.trim();
+                    if (!id.isEmpty() && !out.contains(id)) out.add(id);
+                }
+            }
+            return out;
+        }
+        // extractErrorMessage falls back to the raw body; only surface it
+        // when the payload actually carries an error/message field.
+        boolean hasError = dig(root, "error") != null
+                || dig(root, "message") instanceof String;
+        String err = hasError ? extractErrorMessage(body) : "";
+        throw new AiException(err.isEmpty()
+                ? "接口返回中没有模型列表（缺少 data 字段），可手动填写模型名"
+                : err, 0);
+    }
+
+    /** Case-insensitive substring filter for the model picker search box. */
+    public static List<String> filterModels(List<String> models, String query) {
+        List<String> out = new ArrayList<>();
+        String q = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
+        for (String m : models) {
+            if (q.isEmpty() || m.toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                out.add(m);
+            }
+        }
+        return out;
+    }
+
     /** One chat turn; role is "system", "user" or "assistant". */
     public static final class Msg {
         public final String role;
