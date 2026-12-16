@@ -43,7 +43,7 @@ jobs:
       - name: Restore release keystore (optional)
         env:
           KS_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-        if: env.KS_BASE64 != ""
+        if: env.KS_BASE64 != ''
         run: |
           mkdir -p .keys
           echo "$KS_BASE64" | base64 -d > .keys/release.jks
