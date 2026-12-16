@@ -570,9 +570,18 @@ public final class RemoteFiles {
             if (head.startsWith("ERR")) throw remoteErr(head);
             String[] p = head.split(" ");
             if (p.length < 5 || !"ROK".equals(p[0])) throw new IOException("对方响应无效");
-            int level = Integer.parseInt(p[1]);
+            int level;
+            int count;
+            try {
+                level = Integer.parseInt(p[1]);
+                count = Integer.parseInt(p[3]);
+            } catch (NumberFormatException e) {
+                throw new IOException("对方响应无效");
+            }
+            // The count comes from the peer: without a bound a bad or hostile
+            // reply parks this thread reading lines until the 30s timeout.
+            if (count < 0 || count > 200000) throw new IOException("目录条目过多");
             String label = Fmt.unescape(p[2]);
-            int count = Integer.parseInt(p[3]);
             List<RemoteFs.Entry> entries = new ArrayList<>();
             for (int i = 0; i < count; i++) {
                 RemoteFs.Entry e = RemoteFs.decodeEntry(ch.readRequired());
@@ -595,8 +604,12 @@ public final class RemoteFiles {
             String[] p = head.split(" ");
             if (p.length < 5 || !"ROK".equals(p[0])) throw new IOException("对方响应无效");
             String name = path.substring(path.lastIndexOf('/') + 1);
-            return new RemoteFs.Entry(name, Fmt.unescape(p[4]), "d".equals(p[1]),
-                    false, Long.parseLong(p[2]), Long.parseLong(p[3]));
+            try {
+                return new RemoteFs.Entry(name, Fmt.unescape(p[4]), "d".equals(p[1]),
+                        false, Long.parseLong(p[2]), Long.parseLong(p[3]));
+            } catch (NumberFormatException e) {
+                throw new IOException("对方响应无效");
+            }
         } finally {
             ch.close();
         }
