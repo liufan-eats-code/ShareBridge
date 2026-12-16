@@ -19,13 +19,17 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      # The ubuntu-latest runner image already ships the Android SDK at
+      # $ANDROID_HOME (platforms/android-35, build-tools/35.0.0). We do not
+      # use android-actions/setup-android: its v3 release runs
+      # "sdkmanager tools", which no longer exists and fails the job.
+      - name: Show Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" | head
+          ls "$ANDROID_HOME/build-tools" | head
 
       - name: Host tests
         env:
@@ -39,7 +43,7 @@ jobs:
       - name: Restore release keystore (optional)
         env:
           KS_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-        if: env.KS_BASE64 != ''
+        if: env.KS_BASE64 != ""
         run: |
           mkdir -p .keys
           echo "$KS_BASE64" | base64 -d > .keys/release.jks
