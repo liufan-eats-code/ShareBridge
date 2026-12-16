@@ -100,6 +100,79 @@ public final class DirectConfig {
         return b.toString();
     }
 
+    // ---------------------------------------------- custom credentials
+
+    /** True when the user set a custom value (empty = random each time). */
+    public static boolean hasCustom(String s) {
+        return s != null && !s.isEmpty();
+    }
+
+    /**
+     * Validates a custom hotspot SSID; empty is fine (means random).
+     * Returns a user-readable error, or null when acceptable. SSIDs are
+     * 1-32 bytes on the wire, counted in UTF-8.
+     */
+    public static String ssidError(String ssid) {
+        if (!hasCustom(ssid)) return null;
+        int bytes = ssid.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        if (bytes > 32) {
+            return "热点名称太长（UTF-8 " + bytes + " 字节，上限 32 字节，中文约 10 个字）";
+        }
+        for (int i = 0; i < ssid.length(); i++) {
+            char c = ssid.charAt(i);
+            if (c < 0x20 || c == 0x7F) return "热点名称不能包含控制字符";
+        }
+        return null;
+    }
+
+    /**
+     * Validates a custom WPA passphrase; empty is fine (means random).
+     * WPA requires 8-63 printable ASCII characters.
+     */
+    public static String passphraseError(String pass) {
+        if (!hasCustom(pass)) return null;
+        if (pass.length() < 8 || pass.length() > 63) {
+            return "热点密码需 8–63 位（当前 " + pass.length() + " 位）";
+        }
+        for (int i = 0; i < pass.length(); i++) {
+            char c = pass.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return "热点密码只能用可打印 ASCII 字符（字母、数字、符号、空格）";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * P2P group name for a custom SSID: Wi-Fi Direct names must start
+     * with {@code DIRECT-}, added here when missing. Returns null for
+     * empty input (caller generates a random group name).
+     */
+    public static String p2pSsidFor(String customSsid) {
+        if (!hasCustom(customSsid)) return null;
+        return isP2pSsid(customSsid) ? customSsid : P2P_PREFIX + customSsid;
+    }
+
+    /**
+     * Extra validation when the custom SSID will be used as a P2P group
+     * name (normal tier, API 29+): after the DIRECT- prefix it must fit
+     * the SSID limit and the conservative P2P charset. Returns an error
+     * or null. Privileged cmd-wifi hotspots do not need this.
+     */
+    public static String p2pSsidError(String customSsid) {
+        String group = p2pSsidFor(customSsid);
+        if (group == null) return null;
+        if (group.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 32) {
+            return "普通档组名会自动加 DIRECT- 前缀，总长不能超过 32 字节，"
+                    + "请缩短名称（或切到 ADB/Root 使用完整名称）";
+        }
+        if (!isValidP2pSsid(group)) {
+            return "普通档 Wi-Fi Direct 组名只能用字母、数字、- 和 _"
+                    + "（实际组名 " + group + "）；中文/空格名称请切到 ADB/Root";
+        }
+        return null;
+    }
+
     /** True when every char is in our generated charset (shell-safe). */
     public static boolean isGeneratedCredential(String s) {
         if (s == null || s.isEmpty()) return false;

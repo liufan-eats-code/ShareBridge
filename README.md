@@ -48,8 +48,11 @@ channel with the rest of the home network, and the sender can prefer the
 up (turn Bluetooth off and keep the phones close for full speed), and the
 receiver has no internet while joined to the hotspot.
 
-- **Sender, Root/ADB:** hotspot via `cmd wifi start-lohs/start-softap`
-  with a random `ShareBridge-XXXX` SSID and 10-char passphrase each time.
+- **Sender, Root/ADB:** hotspot via `cmd wifi start-lohs/start-softap`.
+  The SSID and passphrase can be customized on the send screen
+  (persisted; empty means a random `ShareBridge-XXXX` SSID and 10-char
+  passphrase each time; SSID 1-32 UTF-8 bytes, passphrase 8-63
+  printable ASCII, validated inline).
   Band (auto/2.4/5/6GHz) and security (WPA2 / WPA3-transition; 6GHz
   forces WPA3) are selectable and degrade automatically on failure
   (tethered hotspot, then WPA2, then any band), finally falling back to
@@ -61,10 +64,15 @@ receiver has no internet while joined to the hotspot.
   requested (`WifiP2pConfig.Builder.setGroupOperatingBand`); the
   system may still grant 2.4GHz, so the actual operating frequency is
   read back (`WifiP2pGroup.getFrequency()`, Android 11+) and shown,
-  never assumed. Android 8-9 creates a system-named group (band
-  system-chosen). If group creation fails (busy, unsupported, a
-  residual group that survives one remove-and-retry), it falls back to
-  the public `startLocalOnlyHotspot` API and says so on screen. Needs
+  never assumed. A custom SSID gets the mandatory `DIRECT-` prefix
+  (shown on the send screen; letters/digits/`-`/`_` only), and a custom
+  passphrase is used as-is. Android 8-9 creates a system-named group
+  (band system-chosen, custom credentials do not apply). If group
+  creation fails (busy, unsupported, a residual group that survives one
+  remove-and-retry), it falls back to the public
+  `startLocalOnlyHotspot` API and says so on screen - that fallback is
+  system-named, so custom credentials do not apply there either, which
+  the waiting screen states explicitly. Needs
   the nearby-devices (Android 13+) or fine-location permission, Wi-Fi
   on, and (for the local-hotspot fallback) location services on.
 - **Receiver (Android 10+):** enter the name/passphrase shown on the
@@ -82,9 +90,9 @@ receiver has no internet while joined to the hotspot.
   binding is released when the transfer ends or is cancelled.
   Android < 10: join the hotspot manually, then receive in LAN mode.
 - The hotspot is stopped when the share finishes, is cancelled, or the
-  activity is destroyed; a residual `ShareBridge-XXXX` hotspot from a
-  killed process is detected on the send screen (privileged tiers) with a
-  one-tap close.
+  activity is destroyed; a residual hotspot (random
+  `ShareBridge-XXXX` or the custom SSID) from a killed process is
+  detected on the send screen (privileged tiers) with a one-tap close.
 
 ## Where received files go
 

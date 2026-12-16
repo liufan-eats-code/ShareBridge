@@ -53,6 +53,7 @@ public final class DirectConfigTest {
         testP2pBandAndFrequency();
         testFallbackPlans();
         testProbe();
+        testCustomCredentials();
         System.out.println("DirectConfigTest: " + passed + " passed, "
                 + failed + " failed");
         if (failed > 0) System.exit(1);
@@ -299,5 +300,65 @@ public final class DirectConfigTest {
         check(!DirectConfig.isProbe(padded, padded.length),
                 "probe with trailing bytes rejected");
         check(!DirectConfig.isProbe(null, 0), "probe null rejected");
+    }
+
+    private static void testCustomCredentials() {
+        // Empty means random: always acceptable.
+        check(DirectConfig.ssidError("") == null, "empty ssid ok (random)");
+        check(DirectConfig.ssidError(null) == null, "null ssid ok (random)");
+        check(DirectConfig.passphraseError("") == null, "empty pass ok (random)");
+        check(!DirectConfig.hasCustom(""), "empty not custom");
+        check(DirectConfig.hasCustom("x"), "non-empty custom");
+
+        // SSID: 1-32 UTF-8 bytes, no control chars.
+        check(DirectConfig.ssidError("MyHotspot") == null, "ascii ssid ok");
+        check(DirectConfig.ssidError("我的热点") == null, "chinese ssid ok");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 32; i++) sb.append('a');
+        check(DirectConfig.ssidError(sb.toString()) == null, "32-byte ssid ok");
+        check(DirectConfig.ssidError(sb.toString() + "a") != null,
+                "33-byte ssid rejected");
+        StringBuilder cn = new StringBuilder();
+        for (int i = 0; i < 11; i++) cn.append('热');
+        check(DirectConfig.ssidError(cn.toString()) != null,
+                "11 chinese chars = 33 bytes rejected");
+        check(DirectConfig.ssidError("bad\nname") != null,
+                "control char ssid rejected");
+        check(DirectConfig.ssidError("with space") == null, "space ssid ok");
+
+        // Passphrase: 8-63 printable ASCII.
+        check(DirectConfig.passphraseError("1234567") != null, "7-char pass rejected");
+        check(DirectConfig.passphraseError("12345678") == null, "8-char pass ok");
+        StringBuilder pb = new StringBuilder();
+        for (int i = 0; i < 63; i++) pb.append('x');
+        check(DirectConfig.passphraseError(pb.toString()) == null, "63-char pass ok");
+        check(DirectConfig.passphraseError(pb.toString() + "x") != null,
+                "64-char pass rejected");
+        check(DirectConfig.passphraseError("密码password") != null,
+                "non-ascii pass rejected");
+        check(DirectConfig.passphraseError("with space!") == null,
+                "space/symbol pass ok");
+        check(DirectConfig.passphraseError("tab\there123") != null,
+                "tab pass rejected");
+
+        // P2P group name construction.
+        check(DirectConfig.p2pSsidFor("") == null, "p2p empty -> random");
+        check(DirectConfig.p2pSsidFor(null) == null, "p2p null -> random");
+        check("DIRECT-MyNet".equals(DirectConfig.p2pSsidFor("MyNet")),
+                "p2p prefix added");
+        check("DIRECT-MyNet".equals(DirectConfig.p2pSsidFor("DIRECT-MyNet")),
+                "p2p prefix not doubled");
+        check(DirectConfig.p2pSsidError("MyNet") == null, "p2p name ok");
+        check(DirectConfig.p2pSsidError("") == null, "p2p empty ok");
+        check(DirectConfig.p2pSsidError("我的热点") != null,
+                "p2p chinese name rejected");
+        check(DirectConfig.p2pSsidError("with space") != null,
+                "p2p space name rejected");
+        StringBuilder longName = new StringBuilder();
+        for (int i = 0; i < 26; i++) longName.append('a');
+        check(DirectConfig.p2pSsidError(longName.toString()) != null,
+                "p2p prefixed over 32 rejected");
+        check(DirectConfig.ssidError(longName.toString()) == null,
+                "same name fine for cmd wifi");
     }
 }

@@ -118,6 +118,8 @@ public class MainActivity extends Activity {
     private String directBand = "any";
     private int directBandwidth = 0;
     private boolean directWpa3 = true;
+    private String directSsid = "";
+    private String directPassword = "";
     private DirectHotspot.Session directSession;
     private volatile boolean directStartCancelled;
     private String residualSsid;
@@ -269,6 +271,14 @@ public class MainActivity extends Activity {
         if (directBand == null) directBand = "any";
         directBandwidth = readInt("direct_bandwidth", 0);
         directWpa3 = prefs.getBoolean("direct_wpa3", true);
+        // Sender-side custom hotspot credentials. Deliberately NOT the
+        // direct_ssid/direct_pass keys: those remember the peer's hotspot on
+        // the receive screen, and sharing one key made the two overwrite
+        // each other.
+        directSsid = prefs.getString("direct_custom_ssid", "");
+        if (directSsid == null) directSsid = "";
+        directPassword = prefs.getString("direct_custom_pass", "");
+        if (directPassword == null) directPassword = "";
         selfTestEnabled = prefs.getBoolean("selftest_on", false);
         selfTestMb = readLong("selftest_mb", 8L);
         // Old builds wrote multi-GB self-test payloads into internal cache,
@@ -898,15 +908,19 @@ public class MainActivity extends Activity {
             card.addView(closeResidual);
             card.addView(Ui.spacer(this, 12));
         }
+        addDirectCredentialInputs(card);
+        card.addView(Ui.spacer(this, 12));
         if (sendMode == PrivilegeMode.NORMAL) {
             card.addView(Ui.text(this,
                     (Build.VERSION.SDK_INT >= 29
                             ? "普通档优先建 Wi-Fi Direct 组并请求 5GHz 频段"
                                     + "（实际频段开始后显示，系统可能仍给 2.4GHz）；"
-                                    + "建组失败自动回退系统本地热点。"
-                            : "普通档优先建 Wi-Fi Direct 组（系统命名、频段由系统选择）；"
+                                    + "建组失败自动回退系统本地热点，"
+                                    + "回退时名称/密码由系统生成、不用自定义的。"
+                            : "普通档优先建 Wi-Fi Direct 组（系统命名、频段由系统选择，"
+                                    + "自定义名称/密码不生效）；"
                                     + "建组失败自动回退系统本地热点。")
-                            + "热点名与密码开始分享后显示。切到 ADB/Root 可指定频段与加密方式。",
+                            + "切到 ADB/Root 可指定频段与加密方式。",
                     12, Theme.TEXT_DIM, Theme.body()));
             return;
         }
@@ -949,9 +963,133 @@ public class MainActivity extends Activity {
         card.addView(Ui.text(this,
                 "经 cmd wifi 开热点：频段与加密可指定（失败自动降级）；"
                         + "带宽无命令参数，由系统/驱动按频段决定，偏好仅记录。"
-                        + "6GHz 强制 WPA3。热点名与密码每次随机生成。",
+                        + "6GHz 强制 WPA3。名称/密码留空则每次随机生成；"
+                        + "若特权热点失败回退系统本地热点，自定义名称/密码不生效。",
                 11, Theme.TEXT_MUTE, Theme.body()));
         maybeCheckResidualHotspot(refresh);
+    }
+
+
+    /** First custom-credential validation error for the current tier, or null. */
+    private String directCredentialError() {
+        String err = DirectConfig.ssidError(directSsid);
+        if (err != null) return err;
+        err = DirectConfig.passphraseError(directPassword);
+        if (err != null) return err;
+        if (sendMode == PrivilegeMode.NORMAL && Build.VERSION.SDK_INT >= 29) {
+            return DirectConfig.p2pSsidError(directSsid);
+        }
+        return null;
+    }
+
+    /**
+     * Custom hotspot name/password inputs. Empty = random each time.
+     * Values persist as typed; validation errors show inline and block
+     * starting the share (see startShare).
+     */
+    private void addDirectCredentialInputs(LinearLayout card) {
+        card.addView(Ui.label(this, "热点名称（留空随机）"));
+        card.addView(Ui.spacer(this, 8));
+        final EditText ssidBox = directInput("如 ShareBridge-XXXX", directSsid, false);
+        card.addView(ssidBox);
+        final TextView ssidError = Ui.text(this, "", 11, Theme.RED, Theme.body());
+        card.addView(ssidError);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.label(this, "热点密码（留空随机，8–63 位）"));
+        card.addView(Ui.spacer(this, 8));
+        LinearLayout passRow = Ui.row(this);
+        final EditText passBox = directInput("8–63 位可打印 ASCII", directPassword, true);
+        passBox.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passBox.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        passRow.addView(passBox);
+        passRow.addView(Ui.hspacer(this, 8));
+        final TextView toggleShow = Ui.ghost(this, "显示");
+        final boolean[] shown = {false};
+        toggleShow.setOnClickListener(x -> {
+            shown[0] = !shown[0];
+            int sel = passBox.getSelectionStart();
+            passBox.setInputType(InputType.TYPE_CLASS_TEXT | (shown[0]
+                    ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            if (sel >= 0) passBox.setSelection(Math.min(sel, passBox.length()));
+            toggleShow.setText(shown[0] ? "隐藏" : "显示");
+        });
+        passRow.addView(toggleShow);
+        card.addView(passRow);
+        final TextView passError = Ui.text(this, "", 11, Theme.RED, Theme.body());
+        card.addView(passError);
+        final TextView preview = Ui.text(this, "", 11, Theme.TEXT_MUTE, Theme.body());
+        card.addView(Ui.spacer(this, 6));
+        card.addView(preview);
+
+        final Runnable validate = new Runnable() {
+            @Override public void run() {
+                String se = DirectConfig.ssidError(directSsid);
+                if (se == null && sendMode == PrivilegeMode.NORMAL
+                        && Build.VERSION.SDK_INT >= 29) {
+                    se = DirectConfig.p2pSsidError(directSsid);
+                }
+                ssidError.setText(se == null ? "" : se);
+                ssidError.setVisibility(se == null ? View.GONE : View.VISIBLE);
+                String pe = DirectConfig.passphraseError(directPassword);
+                passError.setText(pe == null ? "" : pe);
+                passError.setVisibility(pe == null ? View.GONE : View.VISIBLE);
+                String note;
+                if (!DirectConfig.hasCustom(directSsid)
+                        && !DirectConfig.hasCustom(directPassword)) {
+                    note = "名称与密码留空：每次开始分享时随机生成。";
+                } else if (sendMode == PrivilegeMode.NORMAL
+                        && Build.VERSION.SDK_INT >= 29
+                        && DirectConfig.hasCustom(directSsid)) {
+                    note = "普通档实际组名：" + DirectConfig.p2pSsidFor(directSsid)
+                            + "（自动加 DIRECT- 前缀）；回退系统本地热点时不用自定义值。";
+                } else if (sendMode == PrivilegeMode.NORMAL) {
+                    note = "Android 8-9 为系统命名组，自定义名称/密码不生效。";
+                } else {
+                    note = "Root/ADB 热点直接使用自定义名称/密码；"
+                            + "回退系统本地热点时不用自定义值，等待页会明示。";
+                }
+                preview.setText(note);
+            }
+        };
+        ssidBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                directSsid = e.toString();
+                prefs.edit().putString("direct_custom_ssid", directSsid).apply();
+                validate.run();
+            }
+        });
+        passBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                directPassword = e.toString();
+                prefs.edit().putString("direct_custom_pass", directPassword).apply();
+                validate.run();
+            }
+        });
+        card.addView(Ui.spacer(this, 8));
+        LinearLayout btnRow = Ui.row(this);
+        TextView randomBtn = Ui.ghost(this, "随机生成");
+        randomBtn.setOnClickListener(x -> {
+            java.security.SecureRandom rnd = new java.security.SecureRandom();
+            ssidBox.setText(DirectConfig.randomSsid(rnd));
+            passBox.setText(DirectConfig.randomPassphrase(rnd));
+        });
+        btnRow.addView(randomBtn);
+        btnRow.addView(Ui.hspacer(this, 8));
+        TextView clearBtn = Ui.ghost(this, "清除（恢复随机）");
+        clearBtn.setOnClickListener(x -> {
+            ssidBox.setText("");
+            passBox.setText("");
+        });
+        btnRow.addView(clearBtn);
+        card.addView(btnRow);
+        validate.run();
     }
 
     /** One background residual-hotspot check per process (privileged send). */
@@ -962,7 +1100,7 @@ public class MainActivity extends Activity {
         if (shell == null) return;
         new Thread(new Runnable() {
             @Override public void run() {
-                final String found = DirectHotspot.findResidualSsid(shell);
+                final String found = DirectHotspot.findResidualSsid(shell, directSsid);
                 if (found != null) {
                     ui.post(new Runnable() {
                         @Override public void run() {
@@ -3405,6 +3543,11 @@ public class MainActivity extends Activity {
     private void startShare() {
         if (picked.isEmpty() && pickedDirs.isEmpty()) return;
         if (sendTransport.isDirect()) {
+            String credError = directCredentialError();
+            if (credError != null) {
+                toast(credError);
+                return;
+            }
             if (Build.VERSION.SDK_INT < 26) {
                 toast("Direct 发送需要 Android 8.0 以上，已切回 LAN");
                 sendTransport = TransportMode.LAN;
@@ -3428,6 +3571,8 @@ public class MainActivity extends Activity {
         final String band = directBand;
         final int bw = directBandwidth;
         final boolean wpa3 = directWpa3;
+        final String customSsid = directSsid;
+        final String customPass = directPassword;
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -3438,7 +3583,8 @@ public class MainActivity extends Activity {
                         shell = shellFor(mode);
                     }
                     final DirectHotspot.Session session = DirectHotspot.startSender(
-                            MainActivity.this, shell, band, bw, wpa3);
+                            MainActivity.this, shell, band, bw, wpa3,
+                            customSsid, customPass);
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (directStartCancelled) {

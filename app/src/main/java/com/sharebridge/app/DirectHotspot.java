@@ -69,8 +69,9 @@ import java.util.regex.Pattern;
  * back to {@link WifiNetworkSpecifier} + {@code requestNetwork} +
  * {@code bindProcessToNetwork}; other SSIDs use the specifier directly.
  *
- * Credentials are generated locally, shown on screen, never logged and
- * (sender side) never persisted.
+ * Credentials are generated locally (or user-customized), shown on
+ * screen, and never logged; custom values are persisted by the UI layer
+ * only, and the passphrase itself is never written to the log.
  */
 public final class DirectHotspot {
     private DirectHotspot() {}
@@ -158,11 +159,17 @@ public final class DirectHotspot {
      * @throws Exception with a user-readable message when every path fails
      */
     public static Session startSender(Context ctx, PrivShell shell,
-                                      String band, int bandwidthPref, boolean wpa3)
+                                      String band, int bandwidthPref, boolean wpa3,
+                                      String customSsid, String customPassphrase)
             throws Exception {
         SecureRandom rnd = new SecureRandom();
-        String ssid = DirectConfig.randomSsid(rnd);
-        String passphrase = DirectConfig.randomPassphrase(rnd);
+        boolean customName = DirectConfig.hasCustom(customSsid);
+        boolean customPass = DirectConfig.hasCustom(customPassphrase);
+        String ssid = customName ? customSsid : DirectConfig.randomSsid(rnd);
+        String passphrase = customPass ? customPassphrase
+                : DirectConfig.randomPassphrase(rnd);
+        AppLog.i("direct", "热点凭据：名称" + (customName ? "自定义" : "随机")
+                + "，密码" + (customPass ? "自定义" : "随机"));
         StringBuilder errors = new StringBuilder();
 
         if (shell != null) {
@@ -211,7 +218,8 @@ public final class DirectHotspot {
                     || plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL) {
                 try {
                     Session s = startP2pGroup(ctx, bandwidthPref,
-                            plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL);
+                            plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL,
+                            customSsid, customPassphrase);
                     AppLog.i("direct", "Wi-Fi Direct 组已建立 · "
                             + DirectConfig.frequencyLabel(s.frequencyMhz)
                             + (s.ip != null ? " · " + s.ip : ""));
@@ -230,6 +238,14 @@ public final class DirectHotspot {
             if (p2pError != null) {
                 s.fallbackNote = "Wi-Fi Direct 建组失败（" + p2pError
                         + "），已回退系统本地热点（频段由系统选择）";
+            }
+            if (customName || customPass) {
+                String note = "系统本地热点由系统生成名称与密码，"
+                        + "本次未使用自定义" + (customName && customPass
+                                ? "名称和密码" : customName ? "名称" : "密码")
+                        + "，请按上方实际显示连接";
+                s.fallbackNote = s.fallbackNote == null ? note
+                        : s.fallbackNote + "\n" + note;
             }
             return s;
         } catch (Exception e) {
@@ -257,7 +273,8 @@ public final class DirectHotspot {
      * Blocking: call off-UI.
      */
     private static Session startP2pGroup(Context ctx, int bandwidthPref,
-                                         boolean legacy) throws Exception {
+                                         boolean legacy, String customSsid,
+                                         String customPassphrase) throws Exception {
         WifiManager wm = (WifiManager) ctx.getApplicationContext()
                 .getSystemService(Context.WIFI_SERVICE);
         if (wm != null && !wm.isWifiEnabled()) {
@@ -271,8 +288,11 @@ public final class DirectHotspot {
         if (channel == null) throw new Exception("Wi-Fi Direct 初始化失败");
 
         SecureRandom rnd = new SecureRandom();
-        final String wantSsid = DirectConfig.randomP2pSsid(rnd);
-        final String wantPass = DirectConfig.randomPassphrase(rnd);
+        String customGroup = DirectConfig.p2pSsidFor(customSsid);
+        final String wantSsid = customGroup != null ? customGroup
+                : DirectConfig.randomP2pSsid(rnd);
+        final String wantPass = DirectConfig.hasCustom(customPassphrase)
+                ? customPassphrase : DirectConfig.randomPassphrase(rnd);
 
         String lastError = null;
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -322,6 +342,12 @@ public final class DirectHotspot {
                             s.p2pChannel = channel;
                             s.frequencyMhz = freq;
                             s.ip = ip;
+                            if (legacy && (DirectConfig.hasCustom(customSsid)
+                                    || DirectConfig.hasCustom(customPassphrase))) {
+                                s.fallbackNote = "Android 8-9 为系统命名组，"
+                                        + "本次未使用自定义名称/密码，"
+                                        + "请按上方实际显示连接";
+                            }
                             return s;
                         }
                         lastError = "Wi-Fi Direct 组已建但接口 IP 未出现";
@@ -546,11 +572,15 @@ public final class DirectHotspot {
      * its cmd-wifi hotspot still up. Returns the SSID if {@code cmd wifi
      * status} mentions one of ours. Blocking: call off-UI.
      */
-    public static String findResidualSsid(PrivShell shell) {
+    public static String findResidualSsid(PrivShell shell, String customSsid) {
         if (shell == null) return null;
         try {
             PrivShell.Result r = shell.exec("cmd wifi status", 10);
             if (r.stdout != null) {
+                if (DirectConfig.hasCustom(customSsid)
+                        && r.stdout.contains(customSsid)) {
+                    return customSsid;
+                }
                 Matcher m = RESIDUAL_SSID.matcher(r.stdout);
                 if (m.find()) return m.group();
             }
