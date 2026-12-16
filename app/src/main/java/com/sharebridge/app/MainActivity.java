@@ -122,6 +122,11 @@ public class MainActivity extends Activity {
     private final List<Source> picked = new ArrayList<>();
     /** Empty directories from picked folders (rel paths), sent with the share. */
     private final List<String> pickedDirs = new ArrayList<>();
+    // Picked-files window state (fixed-height inner scroll on the send page).
+    private ScrollView pickedScroll;
+    private LinearLayout pickedRows;
+    private TextView pickedHeadText;
+    private int pickedShown = 60;
     // --- Privilege modes (send/recv independent, persisted) ---
     private PrivilegeMode sendMode = PrivilegeMode.NORMAL;
     private PrivilegeMode recvMode = PrivilegeMode.NORMAL;
@@ -1448,6 +1453,12 @@ public class MainActivity extends Activity {
         appBarText = null;
         mediaListView = null;
         mediaBarText = null;
+        // The picked-files window lives inside the page being torn down here;
+        // drop the references too so renderPickedRows cannot touch detached
+        // views of a previous screen.
+        pickedScroll = null;
+        pickedRows = null;
+        pickedHeadText = null;
         content.removeAllViews();
         dial = null; segBar = null; speedText = null; etaText = null; phaseText = null;
         fileNowText = null; fileCountText = null; byteNowText = null; filePctText = null; fileBar = null;
@@ -2520,30 +2531,10 @@ public class MainActivity extends Activity {
                     11, Theme.TEXT_MUTE, Theme.body()));
         }
 
+        v.addView(Ui.spacer(this, 18));
+        v.addView(pickedList());
         if (!picked.isEmpty() || !pickedDirs.isEmpty()) {
-            v.addView(Ui.spacer(this, 18));
-            v.addView(pickedList());
-            v.addView(Ui.spacer(this, 18));
-
-            long total = 0;
-            for (Source src : picked) total += src.size();
-            LinearLayout sum = Ui.row(this);
-            sum.addView(Ui.label(this, "待发送"));
-            sum.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            sum.addView(Ui.mono(this, picked.size() + " 个文件"
-                    + (pickedDirs.isEmpty() ? "" : " · " + pickedDirs.size() + " 个空目录")
-                    + " · " + Fmt.bytes(total), 13, Theme.TEXT_DIM));
-            v.addView(sum);
             v.addView(Ui.spacer(this, 14));
-            TextView clearBtn = Ui.ghost(this, "清空待发送列表");
-            clearBtn.setOnClickListener(x -> {
-                picked.clear();
-                pickedDirs.clear();
-                showSend();
-            });
-            v.addView(clearBtn);
-            v.addView(Ui.spacer(this, 14));
-
             TextView go = Ui.button(this, "开始分享", Theme.ACCENT, 0xFFFFFFFF);
             go.setOnClickListener(x -> startShare());
             Ui.press(go);
@@ -2565,51 +2556,160 @@ public class MainActivity extends Activity {
         swap(v);
     }
 
+    /**
+     * 待发送列表窗口：固定高度上限、窗口内独立上下滚动。文件少时按内容
+     * 收缩，多时封顶（约 320dp / 屏高 42% 取小），不再把发送页拉长。
+     * 行分批渲染（首批 60、滚到底或点「显示更多」续加），千级文件也不卡；
+     * 移除单个文件原地刷新并保持窗口滚动位置。
+     */
     private View pickedList() {
         LinearLayout card = Ui.card(this);
         LinearLayout head = Ui.row(this);
-        head.addView(Ui.label(this, "文件"));
+        head.addView(Ui.label(this, "待发送"));
         head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        head.addView(Ui.mono(this, String.valueOf(picked.size()), 12, Theme.TEXT_MUTE));
+        pickedHeadText = Ui.mono(this, "", 12, Theme.TEXT_DIM);
+        head.addView(pickedHeadText);
+        TextView clearBtn = Ui.text(this, "清空", 13, Theme.ACCENT_DEEP, Theme.body());
+        clearBtn.setPadding(Theme.dp(this, 14), Theme.dp(this, 4), 0, Theme.dp(this, 4));
+        clearBtn.setClickable(true);
+        clearBtn.setOnClickListener(x -> {
+            if (picked.isEmpty() && pickedDirs.isEmpty()) return;
+            picked.clear();
+            pickedDirs.clear();
+            pickedShown = 60;
+            showSend();
+        });
+        head.addView(clearBtn);
         card.addView(head);
         card.addView(Ui.spacer(this, 10));
 
-        int shown = Math.min(picked.size(), 40);
+        pickedScroll = new ScrollView(this);
+        pickedScroll.setVerticalScrollBarEnabled(true);
+        pickedScroll.setScrollbarFadingEnabled(true);
+        // Nested scrolling: while the window itself can still move in the
+        // drag direction, keep the gesture; at its edge, hand it back so
+        // the outer page takes over smoothly.
+        pickedScroll.setOnTouchListener(new View.OnTouchListener() {
+            private float lastY;
+            @Override public boolean onTouch(View view, android.view.MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        lastY = e.getY();
+                        view.getParent().requestDisallowInterceptTouchEvent(
+                                pickedScroll.canScrollVertically(1)
+                                        || pickedScroll.canScrollVertically(-1));
+                        break;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        float dy = lastY - e.getY();
+                        lastY = e.getY();
+                        boolean can = dy > 0 ? pickedScroll.canScrollVertically(1)
+                                : pickedScroll.canScrollVertically(-1);
+                        view.getParent().requestDisallowInterceptTouchEvent(can);
+                        break;
+                    case android.view.MotionEvent.ACTION_UP:
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        view.getParent().requestDisallowInterceptTouchEvent(false);
+                        break;
+                }
+                return false;
+            }
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            pickedScroll.setOnScrollChangeListener(new View.OnScrollChangeListener() {
+                @Override public void onScrollChange(View view, int x, int y,
+                                                     int oldX, int oldY) {
+                    if (pickedRows == null || pickedShown >= picked.size()) return;
+                    int viewport = pickedScroll.getHeight();
+                    int contentH = pickedRows.getHeight();
+                    if (y + viewport >= contentH - Theme.dp(MainActivity.this, 240)) {
+                        pickedShown = Math.min(picked.size(), pickedShown + 120);
+                        renderPickedRows(false);
+                    }
+                }
+            });
+        }
+        pickedRows = Ui.column(this);
+        pickedScroll.addView(pickedRows, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(pickedScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        renderPickedRows(true);
+        return card;
+    }
+
+    private void renderPickedRows(boolean resetScroll) {
+        if (pickedRows == null || pickedScroll == null) return;
+        final int keepY = resetScroll ? 0 : pickedScroll.getScrollY();
+        long total = 0;
+        for (Source src : picked) total += src.size();
+        if (pickedHeadText != null) {
+            pickedHeadText.setText(picked.size() + " 个文件"
+                    + (pickedDirs.isEmpty() ? "" : " · " + pickedDirs.size() + " 个空目录")
+                    + " · " + Fmt.bytes(total));
+        }
+        pickedRows.removeAllViews();
+        if (picked.isEmpty()) {
+            TextView empty = Ui.text(this, pickedDirs.isEmpty()
+                            ? "尚未选择文件。用上方入口添加文件、文件夹、媒体或应用。"
+                            : "只有空目录（" + pickedDirs.size() + " 个），开始分享后会原样在对端创建。",
+                    12, Theme.TEXT_MUTE, Theme.body());
+            empty.setPadding(0, Theme.dp(this, 10), 0, Theme.dp(this, 10));
+            pickedRows.addView(empty);
+        }
+        int shown = Math.min(picked.size(), pickedShown);
         for (int i = 0; i < shown; i++) {
-            final int idx = i;
-            Source s = picked.get(i);
+            final Source src = picked.get(i);
             LinearLayout r = Ui.row(this);
             r.setPadding(0, Theme.dp(this, 7), 0, Theme.dp(this, 7));
-
             TextView dot = Ui.text(this, "▪", 10, Theme.ACCENT_DEEP, Theme.body());
             dot.setPadding(0, 0, Theme.dp(this, 9), 0);
             r.addView(dot);
-
             LinearLayout col = Ui.column(this);
-            TextView n = Ui.text(this, s.relPath(), 13, Theme.TEXT, Theme.body());
+            TextView n = Ui.text(this, src.relPath(), 13, Theme.TEXT, Theme.body());
             n.setMaxLines(1);
             n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             col.addView(n);
-            col.addView(Ui.mono(this, Fmt.bytes(s.size()), 11, Theme.TEXT_MUTE));
+            col.addView(Ui.mono(this, Fmt.bytes(src.size()), 11, Theme.TEXT_MUTE));
             r.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
             TextView rm = Ui.text(this, "✕", 14, Theme.TEXT_MUTE, Theme.body());
             rm.setPadding(Theme.dp(this, 12), Theme.dp(this, 8), 0, Theme.dp(this, 8));
             rm.setClickable(true);
             rm.setOnClickListener(x -> {
-                int at = idx < picked.size() ? idx : -1;
-                if (at >= 0) picked.remove(at);
-                if (share == null) showSend(); else refreshFilesInline();
+                picked.remove(src);
+                if (picked.isEmpty() && pickedDirs.isEmpty()) {
+                    pickedShown = 60;
+                    if (share == null) showSend(); else refreshFilesInline();
+                } else {
+                    renderPickedRows(false);
+                }
             });
             r.addView(rm);
-            card.addView(r);
-            if (i < shown - 1) card.addView(Ui.hairline(this, Theme.LINE_SOFT));
+            pickedRows.addView(r);
+            if (i < shown - 1) pickedRows.addView(Ui.hairline(this, Theme.LINE_SOFT));
         }
         if (picked.size() > shown) {
-            card.addView(Ui.spacer(this, 8));
-            card.addView(Ui.mono(this, "还有 " + (picked.size() - shown) + " 个未展开", 11, Theme.TEXT_MUTE));
+            TextView more = Ui.text(this,
+                    "显示更多（还有 " + (picked.size() - shown) + " 个）",
+                    13, Theme.ACCENT_DEEP, Theme.body());
+            more.setGravity(android.view.Gravity.CENTER);
+            more.setPadding(0, Theme.dp(this, 12), 0, Theme.dp(this, 12));
+            more.setClickable(true);
+            more.setOnClickListener(x -> {
+                pickedShown = Math.min(picked.size(), pickedShown + 120);
+                renderPickedRows(false);
+            });
+            pickedRows.addView(more);
         }
-        return card;
+        // Window height: shrink to content when few, cap when many.
+        int rowH = Theme.dp(this, 52);
+        int contentH = picked.isEmpty() ? Theme.dp(this, 64)
+                : shown * rowH + (picked.size() > shown ? Theme.dp(this, 44) : 0);
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int cap = Math.min(Theme.dp(this, 320), (int) (screenH * 0.42f));
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) pickedScroll.getLayoutParams();
+        lp.height = Math.min(contentH, cap);
+        pickedScroll.setLayoutParams(lp);
+        if (keepY > 0) pickedScroll.post(() -> pickedScroll.scrollTo(0, keepY));
     }
 
     private void refreshFilesInline() {
