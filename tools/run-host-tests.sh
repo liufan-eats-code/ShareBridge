@@ -52,7 +52,7 @@ fi
     tests/host/AppBundleTest.java tests/host/PrivShellTest.java \
     tests/host/DirectConfigTest.java tests/host/AdbSourceTest.java \
     tests/host/AppLogTest.java \
-    tests/host/ConnectQrTest.java
+    tests/host/ConnectQrTest.java tests/host/MediaLibraryTest.java
 
 echo "== run RootBrowser parse tests (no network)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" RootBrowserParseTest
@@ -73,6 +73,8 @@ echo "== run AppLog tests (no network)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" com.sharebridge.app.AppLogTest
 echo "== ConnectQrTest"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" ConnectQrTest
+echo "== run MediaLibrary tests (no network)"
+LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" MediaLibraryTest
 
 echo "== run loopback tests (needs outbound TCP to 127.0.0.1)"
 LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}" "$JAVA" -Dfile.encoding=UTF-8 -classpath "$OUT:$ANDROID_JAR:$LIBS_CP" HostTest

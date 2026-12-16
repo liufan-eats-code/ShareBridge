@@ -20,8 +20,10 @@ package com.sharebridge.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentUris;
 import android.content.DialogInterface;
 import android.content.ContentValues;
+import android.database.Cursor;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
@@ -36,7 +38,10 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.ImageFormat;
+import android.util.LruCache;
+import android.util.Size;
 import android.hardware.Camera;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -48,6 +53,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -90,6 +96,7 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_FOLDER = 44;
     private static final int REQ_EXPORT_LOG = 46;
     private static final int REQ_CAMERA = 47;
+    private static final int REQ_MEDIA = 48;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private FrameLayout root;
@@ -206,6 +213,40 @@ public class MainActivity extends Activity {
     private String qrName = "对端设备";
     private Camera scanCamera;
     private boolean scanDecoding;
+    // --- System-media picker state (recordings / photos / videos) ---
+    private static final class MediaEntry {
+        long id;
+        Uri uri;
+        String name;
+        long size;
+        long dateSec;
+        long durationMs;
+        String relativePath;
+        String dataPath;
+        String bucket;
+        String mime;
+    }
+    private MediaLibrary.Category mediaCategory;
+    private MediaLibrary.Category pendingMediaCategory;
+    private final List<MediaEntry> mediaItems = new ArrayList<>();
+    private final Map<String, MediaEntry> mediaSelected = new LinkedHashMap<>();
+    private String mediaFilter = "";
+    private boolean mediaLoading;
+    private boolean mediaHasMore;
+    private boolean mediaFallbackAllAudio;
+    private String mediaError;
+    private int mediaGen;
+    private int mediaRenderLimit;
+    private LinearLayout mediaListView;
+    private TextView mediaBarText;
+    private final java.util.concurrent.ExecutorService thumbPool =
+            java.util.concurrent.Executors.newFixedThreadPool(3);
+    private final LruCache<String, Bitmap> thumbCache =
+            new LruCache<String, Bitmap>(24 * 1024 * 1024) {
+                @Override protected int sizeOf(String key, Bitmap value) {
+                    return value.getByteCount();
+                }
+            };
 
     private String deviceName;
     private String saveRoot;
@@ -1205,6 +1246,19 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int requestCode,
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MEDIA) {
+            MediaLibrary.Category cat = pendingMediaCategory;
+            pendingMediaCategory = null;
+            if (cat != null) {
+                if (mediaPermissionGranted(cat)) {
+                    showMediaPicker(cat);
+                } else {
+                    AppLog.w("media", "媒体权限被拒绝: " + cat.label);
+                    showMediaPermissionDenied(cat);
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_CAMERA) {
             if (grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
@@ -1331,6 +1385,8 @@ public class MainActivity extends Activity {
         directPassBox = null;
         appListView = null;
         appBarText = null;
+        mediaListView = null;
+        mediaBarText = null;
         content.removeAllViews();
         dial = null; segBar = null; speedText = null; etaText = null; phaseText = null;
         fileNowText = null; fileCountText = null; byteNowText = null; filePctText = null; fileBar = null;
@@ -2351,6 +2407,24 @@ public class MainActivity extends Activity {
         pickDir.setOnClickListener(x -> openFolderPicker());
         Ui.press(pickDir);
         v.addView(pickDir);
+        v.addView(Ui.spacer(this, 14));
+        v.addView(Ui.label(this, "系统媒体"));
+        v.addView(Ui.spacer(this, 8));
+        LinearLayout mediaRow = Ui.row(this);
+        MediaLibrary.Category[] mediaCats = MediaLibrary.Category.values();
+        for (int i = 0; i < mediaCats.length; i++) {
+            final MediaLibrary.Category cat = mediaCats[i];
+            TextView b = Ui.button(this, cat.label, Theme.SURFACE_HI, Theme.TEXT);
+            b.setTextSize(15);
+            int ph = Theme.dp(this, 8), pv = Theme.dp(this, 14);
+            b.setPadding(ph, pv, ph, pv);
+            b.setOnClickListener(x -> openMediaPicker(cat));
+            Ui.press(b);
+            mediaRow.addView(b, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (i < mediaCats.length - 1) mediaRow.addView(Ui.hspacer(this, 10));
+        }
+        v.addView(mediaRow);
         v.addView(Ui.spacer(this, 10));
         int sendLevel = levelFor(sendMode);
         String appLabel = sendLevel >= 2 ? "一键传输应用（全数据）"
@@ -2632,6 +2706,611 @@ public class MainActivity extends Activity {
             if (!r.sources.isEmpty() || !r.emptyDirs.isEmpty()) return r;
         }
         throw new Exception("普通模式不可读该路径（切到 ADB/Root 后重试）: " + path);
+    }
+
+    // -------------------------------------------------------- Media picker
+
+    private static final int MEDIA_PAGE = 500;
+    private static final int MEDIA_RENDER_STEP = 120;
+
+    private boolean mediaPermissionGranted(MediaLibrary.Category cat) {
+        String perm = MediaLibrary.permissionFor(cat, Build.VERSION.SDK_INT);
+        if (perm == null) return true;
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) return true;
+        String partial = MediaLibrary.partialPermissionFor(cat, Build.VERSION.SDK_INT);
+        return partial != null
+                && checkSelfPermission(partial) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Entry point from the send screen: request only this category's permission. */
+    private void openMediaPicker(MediaLibrary.Category cat) {
+        if (mediaPermissionGranted(cat)) {
+            showMediaPicker(cat);
+            return;
+        }
+        pendingMediaCategory = cat;
+        String perm = MediaLibrary.permissionFor(cat, Build.VERSION.SDK_INT);
+        if (perm == null) {
+            showMediaPicker(cat);
+            return;
+        }
+        requestPermissions(new String[]{perm}, REQ_MEDIA);
+    }
+
+    private void showMediaPermissionDenied(final MediaLibrary.Category cat) {
+        screen = "media";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · " + cat.label, this::showSend));
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.eyebrow(this, cat.eyebrow));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "需要" + MediaLibrary.permissionLabel(cat, Build.VERSION.SDK_INT)
+                + "权限", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this,
+                "读取系统" + cat.noun + "需要你授予「"
+                        + MediaLibrary.permissionLabel(cat, Build.VERSION.SDK_INT)
+                        + "」权限，ShareBridge 只在你选择时读取所选文件用于发送。"
+                        + "也可以改用普通文件选择器手动挑选，不需要这个权限。",
+                13, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 18));
+        TextView retry = Ui.button(this, "再次请求权限", Theme.ACCENT, 0xFFFFFFFF);
+        retry.setOnClickListener(x -> openMediaPicker(cat));
+        Ui.press(retry);
+        v.addView(retry);
+        v.addView(Ui.spacer(this, 10));
+        TextView settings = Ui.ghost(this, "去系统设置授权");
+        settings.setOnClickListener(x -> {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } catch (Exception e) {
+                toast("无法打开系统设置");
+            }
+        });
+        v.addView(settings);
+        v.addView(Ui.spacer(this, 10));
+        TextView picker = Ui.ghost(this, "改用文件选择器");
+        picker.setOnClickListener(x -> openPicker());
+        v.addView(picker);
+        swap(v);
+    }
+
+    private void showMediaPicker(MediaLibrary.Category cat) {
+        screen = "media";
+        mediaCategory = cat;
+        mediaFilter = "";
+        mediaItems.clear();
+        mediaSelected.clear();
+        mediaFallbackAllAudio = false;
+        mediaError = null;
+        mediaHasMore = false;
+        mediaRenderLimit = MEDIA_RENDER_STEP;
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("发送 · " + cat.label, this::showSend));
+        v.addView(Ui.spacer(this, 18));
+        v.addView(Ui.eyebrow(this, cat.eyebrow));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "选择" + cat.noun, 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this,
+                cat == MediaLibrary.Category.RECORDINGS
+                        ? "来自系统录音目录（Recordings、MIUI/sound_recorder 等），按时间倒序。"
+                                + "可多选，确认后加入待发送列表。"
+                        : "来自系统媒体库，按时间倒序。可多选，确认后加入待发送列表。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 14));
+
+        final EditText filterBox = new EditText(this);
+        filterBox.setHint("按名称搜索" + cat.noun);
+        filterBox.setHintTextColor(Theme.TEXT_MUTE);
+        filterBox.setTextColor(Theme.TEXT);
+        filterBox.setTextSize(14);
+        filterBox.setSingleLine(true);
+        filterBox.setBackground(Theme.roundStroke(this, Theme.BG_ELEV, 12, Theme.LINE, 1));
+        int fpad = Theme.dp(this, 12);
+        filterBox.setPadding(fpad, fpad, fpad, fpad);
+        filterBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                mediaFilter = s.toString().trim();
+                mediaRenderLimit = MEDIA_RENDER_STEP;
+                // Debounce, then re-query so search reaches past the first page.
+                final int g = ++mediaGen;
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (g == mediaGen && mediaListView != null) loadMediaPage(true);
+                    }
+                }, 350);
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+        v.addView(filterBox);
+        v.addView(Ui.spacer(this, 12));
+
+        mediaListView = Ui.column(this);
+        v.addView(mediaListView);
+        v.addView(Ui.spacer(this, 110));
+        swap(v);
+        buildMediaBar();
+        renderMediaList();
+        loadMediaPage(true);
+    }
+
+    private Uri mediaCollectionUri(MediaLibrary.Category cat) {
+        switch (cat) {
+            case RECORDINGS:
+                return MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+            case PHOTOS:
+                return MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            default:
+                return MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        }
+    }
+
+    /** Loads the next page (or the first page when reset) off the UI thread. */
+    private void loadMediaPage(final boolean reset) {
+        final MediaLibrary.Category cat = mediaCategory;
+        if (cat == null) return;
+        final int gen = ++mediaGen;
+        final String filter = mediaFilter;
+        final int offset = reset ? 0 : mediaItems.size();
+        mediaLoading = true;
+        if (reset) {
+            mediaItems.clear();
+            mediaError = null;
+            mediaHasMore = false;
+            if (filter.isEmpty()) mediaFallbackAllAudio = false;
+        }
+        renderMediaList();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                List<MediaEntry> page = null;
+                boolean fallback = false;
+                String error = null;
+                try {
+                    page = queryMediaPage(cat, filter, offset, false);
+                    if (cat == MediaLibrary.Category.RECORDINGS && reset
+                            && filter.isEmpty() && page.isEmpty()) {
+                        // No recorder directory matched: fall back to all audio
+                        // and say so, instead of showing an empty picker.
+                        page = queryMediaPage(cat, filter, 0, true);
+                        fallback = !page.isEmpty();
+                    }
+                } catch (SecurityException e) {
+                    error = "没有读取" + cat.noun + "的权限";
+                } catch (Exception e) {
+                    error = e.getMessage() == null ? "读取媒体库失败" : e.getMessage();
+                }
+                final List<MediaEntry> fPage = page;
+                final boolean fFallback = fallback;
+                final String fError = error;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (gen != mediaGen || mediaListView == null) return;
+                        mediaLoading = false;
+                        if (fError != null) {
+                            mediaError = fError;
+                            AppLog.w("media", "媒体查询失败 " + cat.label + ": " + fError);
+                        } else if (fPage != null) {
+                            java.util.Set<String> seen = new LinkedHashSet<>();
+                            for (MediaEntry e : mediaItems) seen.add(e.uri.toString());
+                            int added = 0;
+                            for (MediaEntry e : fPage) {
+                                if (seen.add(e.uri.toString())) {
+                                    mediaItems.add(e);
+                                    added++;
+                                }
+                            }
+                            mediaHasMore = fPage.size() >= MEDIA_PAGE && added > 0;
+                            if (reset) mediaFallbackAllAudio = fFallback;
+                            AppLog.i("media", "媒体列表 " + cat.label + " 本页 "
+                                    + fPage.size() + " 条，累计 " + mediaItems.size()
+                                    + (mediaFallbackAllAudio ? "（全部音频回退）" : ""));
+                        }
+                        renderMediaList();
+                    }
+                });
+            }
+        }, "media-query").start();
+    }
+
+    private List<MediaEntry> queryMediaPage(MediaLibrary.Category cat, String filter,
+                                            int offset, boolean allAudio) throws Exception {
+        int sdk = Build.VERSION.SDK_INT;
+        List<String> cols = new ArrayList<>();
+        cols.add(MediaStore.MediaColumns._ID);
+        cols.add(MediaStore.MediaColumns.DISPLAY_NAME);
+        cols.add(MediaStore.MediaColumns.SIZE);
+        cols.add(MediaStore.MediaColumns.DATE_ADDED);
+        cols.add(MediaStore.MediaColumns.DATE_MODIFIED);
+        cols.add(MediaStore.MediaColumns.MIME_TYPE);
+        cols.add(MediaStore.MediaColumns.DATA);
+        if (sdk >= 29) cols.add("relative_path");
+        cols.add("bucket_display_name");
+        if (cat.hasDuration() && sdk >= 29) cols.add("duration");
+        String[] projection = cols.toArray(new String[0]);
+
+        List<String> where = new ArrayList<>();
+        List<String> args = new ArrayList<>();
+        if (filter != null && !filter.isEmpty()) {
+            where.add(MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ? ESCAPE '\\'");
+            args.add("%" + filter.replace("\\", "\\\\")
+                    .replace("%", "\\%").replace("_", "\\_") + "%");
+        }
+        if (cat == MediaLibrary.Category.RECORDINGS && !allAudio) {
+            String[] patterns = {"%recordings/%", "%recording/%", "%sound_recorder%",
+                    "%voice recorder%", "%voice_recorder%", "%call recording%",
+                    "%call_recording%", "%录音%", "%miui%record%",
+                    "Recordings", "Recording"};
+            List<String> pathCols = new ArrayList<>();
+            if (sdk >= 29) pathCols.add("relative_path");
+            pathCols.add(MediaStore.MediaColumns.DATA);
+            pathCols.add("bucket_display_name");
+            StringBuilder group = new StringBuilder("(");
+            boolean first = true;
+            for (String col : pathCols) {
+                for (String pat : patterns) {
+                    if (!first) group.append(" OR ");
+                    first = false;
+                    group.append(col).append(" LIKE ?");
+                    args.add(pat);
+                }
+            }
+            group.append(")");
+            where.add(group.toString());
+        }
+        String selection = where.isEmpty() ? null : Fmt.join(where, " AND ");
+        String[] selectionArgs = args.isEmpty() ? null : args.toArray(new String[0]);
+        String sort = MediaStore.MediaColumns.DATE_ADDED + " DESC, "
+                + MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
+        Uri collection = mediaCollectionUri(cat);
+        Cursor c;
+        if (sdk >= 30) {
+            android.os.Bundle q = new android.os.Bundle();
+            q.putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, selection);
+            q.putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
+                    selectionArgs);
+            q.putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sort);
+            q.putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, MEDIA_PAGE);
+            q.putInt(android.content.ContentResolver.QUERY_ARG_OFFSET, offset);
+            c = getContentResolver().query(collection, projection, q, null);
+        } else {
+            c = getContentResolver().query(collection, projection, selection,
+                    selectionArgs, sort + " LIMIT " + MEDIA_PAGE + " OFFSET " + offset);
+        }
+        List<MediaEntry> out = new ArrayList<>();
+        if (c == null) return out;
+        try {
+            int idI = c.getColumnIndex(MediaStore.MediaColumns._ID);
+            int nameI = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+            int sizeI = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
+            int addedI = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED);
+            int modifiedI = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+            int mimeI = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+            int dataI = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+            int relI = c.getColumnIndex("relative_path");
+            int bucketI = c.getColumnIndex("bucket_display_name");
+            int durI = c.getColumnIndex("duration");
+            while (c.moveToNext()) {
+                MediaEntry e = new MediaEntry();
+                e.id = idI >= 0 ? c.getLong(idI) : 0;
+                e.uri = ContentUris.withAppendedId(collection, e.id);
+                e.name = nameI >= 0 ? c.getString(nameI) : null;
+                if (e.name == null || e.name.isEmpty()) e.name = cat.noun + "-" + e.id;
+                e.size = sizeI >= 0 && !c.isNull(sizeI) ? c.getLong(sizeI) : 0;
+                long added = addedI >= 0 ? c.getLong(addedI) : 0;
+                long modified = modifiedI >= 0 ? c.getLong(modifiedI) : 0;
+                e.dateSec = Math.max(added, modified);
+                e.durationMs = durI >= 0 && !c.isNull(durI) ? c.getLong(durI) : 0;
+                e.mime = mimeI >= 0 ? c.getString(mimeI) : null;
+                e.dataPath = dataI >= 0 ? c.getString(dataI) : null;
+                e.relativePath = relI >= 0 ? c.getString(relI) : null;
+                e.bucket = bucketI >= 0 ? c.getString(bucketI) : null;
+                // The SQL pre-filter is broad; confirm recordings in memory so
+                // e.g. a "recordings" folder of music videos cannot sneak in
+                // via bucket alone on the fallback path.
+                if (cat == MediaLibrary.Category.RECORDINGS && !allAudio
+                        && !MediaLibrary.isRecording(e.relativePath, e.dataPath, e.bucket)) {
+                    continue;
+                }
+                out.add(e);
+            }
+        } finally {
+            c.close();
+        }
+        return out;
+    }
+
+    private List<MediaEntry> filteredMedia() {
+        List<MediaEntry> shown = new ArrayList<>();
+        for (MediaEntry e : mediaItems) {
+            if (MediaLibrary.matches(e.name, e.bucket, mediaFilter)) shown.add(e);
+        }
+        return shown;
+    }
+
+    private void renderMediaList() {
+        if (mediaListView == null || mediaCategory == null) return;
+        MediaLibrary.Category cat = mediaCategory;
+        mediaListView.removeAllViews();
+        if (mediaFallbackAllAudio) {
+            LinearLayout note = Ui.card(this);
+            note.addView(Ui.text(this,
+                    "没有在系统录音目录（Recordings、MIUI/sound_recorder 等）找到录音，"
+                            + "下面显示全部音频，请自行挑选录音文件。",
+                    12, Theme.AMBER, Theme.body()));
+            mediaListView.addView(note);
+            mediaListView.addView(Ui.spacer(this, 12));
+        }
+        List<MediaEntry> shown = filteredMedia();
+        if (shown.isEmpty()) {
+            LinearLayout card = Ui.card(this);
+            String msg;
+            if (mediaError != null) {
+                msg = "读取失败：" + mediaError;
+            } else if (mediaLoading) {
+                msg = "正在读取" + cat.noun + "…";
+            } else if (!mediaFilter.isEmpty()) {
+                msg = "没有匹配「" + mediaFilter + "」的" + cat.noun;
+            } else if (cat == MediaLibrary.Category.RECORDINGS) {
+                msg = "没有找到系统录音。录音通常在 Recordings、MIUI/sound_recorder"
+                        + " 或 Sounds/Recordings 目录；如果你的录音不在媒体库里，"
+                        + "可用下方文件选择器手动添加。";
+            } else {
+                msg = "媒体库里没有" + cat.noun + "。可用下方文件选择器手动添加。";
+            }
+            card.addView(Ui.text(this, msg, 13, Theme.TEXT_DIM, Theme.body()));
+            if (!mediaLoading) {
+                card.addView(Ui.spacer(this, 12));
+                TextView picker = Ui.ghost(this, "改用文件选择器");
+                picker.setOnClickListener(x -> openPicker());
+                card.addView(picker);
+                if (mediaError != null) {
+                    card.addView(Ui.spacer(this, 10));
+                    TextView retry = Ui.ghost(this, "重试");
+                    retry.setOnClickListener(x -> loadMediaPage(true));
+                    card.addView(retry);
+                }
+            }
+            mediaListView.addView(card);
+            updateMediaBar();
+            return;
+        }
+        LinearLayout card = Ui.card(this);
+        int n = Math.min(shown.size(), mediaRenderLimit);
+        for (int i = 0; i < n; i++) {
+            card.addView(mediaRow(shown.get(i)));
+            if (i < n - 1) card.addView(Ui.hairline(this, Theme.LINE_SOFT));
+        }
+        mediaListView.addView(card);
+        if (shown.size() > n) {
+            mediaListView.addView(Ui.spacer(this, 10));
+            TextView more = Ui.ghost(this,
+                    "显示更多（已加载 " + shown.size() + " 条，当前显示 " + n + " 条）");
+            more.setOnClickListener(x -> {
+                mediaRenderLimit += MEDIA_RENDER_STEP;
+                renderMediaList();
+            });
+            mediaListView.addView(more);
+        } else if (mediaHasMore) {
+            mediaListView.addView(Ui.spacer(this, 10));
+            TextView more = Ui.ghost(this,
+                    mediaLoading ? "正在加载…" : "加载更多" + cat.noun);
+            more.setOnClickListener(x -> {
+                if (!mediaLoading) loadMediaPage(false);
+            });
+            mediaListView.addView(more);
+        } else if (mediaLoading) {
+            mediaListView.addView(Ui.spacer(this, 10));
+            mediaListView.addView(Ui.text(this, "正在加载…", 12,
+                    Theme.TEXT_MUTE, Theme.body()));
+        }
+        updateMediaBar();
+    }
+
+    private View mediaRow(final MediaEntry e) {
+        LinearLayout r = Ui.row(this);
+        r.setPadding(0, Theme.dp(this, 8), 0, Theme.dp(this, 8));
+        final String key = e.uri.toString();
+        final boolean[] on = {mediaSelected.containsKey(key)};
+        final TextView box = Ui.text(this, on[0] ? "☑" : "☐", 20,
+                on[0] ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE, Theme.body());
+        box.setPadding(Theme.dp(this, 4), Theme.dp(this, 6),
+                Theme.dp(this, 10), Theme.dp(this, 6));
+        r.addView(box);
+        if (mediaCategory.hasThumbnail()) {
+            ImageView iv = new ImageView(this);
+            int size = Theme.dp(this, 52);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            iv.setBackground(Theme.round(this, Theme.SURFACE_HI, 8));
+            iv.setTag(key);
+            Bitmap cached = thumbCache.get(key);
+            if (cached != null) iv.setImageBitmap(cached);
+            else loadThumb(iv, e);
+            r.addView(iv);
+            r.addView(Ui.hspacer(this, 12));
+        } else {
+            TextView glyph = Ui.text(this, "♪", 22, Theme.ACCENT_DEEP, Theme.body());
+            glyph.setGravity(Gravity.CENTER);
+            int size = Theme.dp(this, 52);
+            glyph.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+            glyph.setBackground(Theme.round(this, Theme.PASTEL_PEACH, 8));
+            r.addView(glyph);
+            r.addView(Ui.hspacer(this, 12));
+        }
+        LinearLayout col = Ui.column(this);
+        TextView name = Ui.text(this, e.name, 14, Theme.TEXT, Theme.body());
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        col.addView(name);
+        StringBuilder meta = new StringBuilder();
+        if (e.dateSec > 0) {
+            meta.append(new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                    .format(new Date(e.dateSec * 1000L)));
+        }
+        if (meta.length() > 0) meta.append(" · ");
+        meta.append(Fmt.bytes(e.size));
+        if (mediaCategory.hasDuration()) {
+            meta.append(" · ").append(MediaLibrary.formatDuration(e.durationMs));
+        }
+        String where = e.relativePath != null && !e.relativePath.isEmpty()
+                ? e.relativePath : e.bucket;
+        if (where != null && !where.isEmpty()) meta.append(" · ").append(where);
+        TextView metaView = Ui.mono(this, meta.toString(), 11, Theme.TEXT_MUTE);
+        metaView.setMaxLines(1);
+        metaView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        col.addView(metaView);
+        r.addView(col, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r.setClickable(true);
+        r.setOnClickListener(x -> {
+            if (mediaSelected.remove(key) == null) mediaSelected.put(key, e);
+            boolean now = mediaSelected.containsKey(key);
+            box.setText(now ? "☑" : "☐");
+            box.setTextColor(now ? Theme.ACCENT_DEEP : Theme.TEXT_MUTE);
+            updateMediaBar();
+        });
+        return r;
+    }
+
+    /** Async thumbnail with an in-memory cache; stale rows never get painted. */
+    private void loadThumb(final ImageView iv, final MediaEntry e) {
+        final String key = e.uri.toString();
+        final MediaLibrary.Category cat = mediaCategory;
+        thumbPool.execute(new Runnable() {
+            @Override public void run() {
+                Bitmap bmp = null;
+                try {
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        bmp = getContentResolver().loadThumbnail(
+                                e.uri, new Size(160, 160), null);
+                    } else if (cat == MediaLibrary.Category.PHOTOS) {
+                        bmp = MediaStore.Images.Thumbnails.getThumbnail(
+                                getContentResolver(), e.id,
+                                MediaStore.Images.Thumbnails.MINI_KIND, null);
+                    } else if (cat == MediaLibrary.Category.VIDEOS) {
+                        bmp = MediaStore.Video.Thumbnails.getThumbnail(
+                                getContentResolver(), e.id,
+                                MediaStore.Video.Thumbnails.MINI_KIND, null);
+                    }
+                } catch (Exception ignored) {
+                    bmp = null;
+                }
+                if (bmp == null) return;
+                thumbCache.put(key, bmp);
+                final Bitmap fBmp = bmp;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (key.equals(iv.getTag())) iv.setImageBitmap(fBmp);
+                    }
+                });
+            }
+        });
+    }
+
+    private void buildMediaBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Theme.roundStroke(this, Theme.SURFACE_HI, 0, Theme.LINE, 1));
+        int p = Theme.dp(this, 14);
+        bar.setPadding(p, p, p, p);
+        mediaBarText = Ui.text(this, "", 13, Theme.TEXT_DIM, Theme.body());
+        bar.addView(mediaBarText, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(Ui.hspacer(this, 8));
+        TextView all = Ui.ghost(this, "全选");
+        all.setOnClickListener(x -> {
+            for (MediaEntry e : filteredMedia()) mediaSelected.put(e.uri.toString(), e);
+            renderMediaList();
+        });
+        bar.addView(all);
+        bar.addView(Ui.hspacer(this, 8));
+        TextView clearSel = Ui.ghost(this, "清空");
+        clearSel.setOnClickListener(x -> {
+            mediaSelected.clear();
+            renderMediaList();
+        });
+        bar.addView(clearSel);
+        bar.addView(Ui.hspacer(this, 8));
+        TextView add = Ui.button(this, "添加到待发送", Theme.ACCENT, 0xFFFFFFFF);
+        add.setTextSize(15);
+        int ph = Theme.dp(this, 18), pv = Theme.dp(this, 12);
+        add.setPadding(ph, pv, ph, pv);
+        add.setOnClickListener(x -> addSelectedMedia());
+        Ui.press(add);
+        bar.addView(add);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        root.addView(bar, lp);
+        // Reuse the overlay-bar slot so clear() removes it on navigation.
+        rootBrowserBar = bar;
+        updateMediaBar();
+    }
+
+    private void updateMediaBar() {
+        if (mediaBarText == null) return;
+        long total = 0;
+        for (MediaEntry e : mediaSelected.values()) total += e.size;
+        mediaBarText.setText("已选 " + mediaSelected.size() + " 个 · " + Fmt.bytes(total));
+    }
+
+    private void addSelectedMedia() {
+        if (mediaSelected.isEmpty()) {
+            toast("先勾选要发送的" + mediaCategory.noun);
+            return;
+        }
+        int added = 0;
+        int dup = 0;
+        for (MediaEntry e : new ArrayList<>(mediaSelected.values())) {
+            if (mediaAlreadyPicked(e)) {
+                dup++;
+                continue;
+            }
+            picked.add(mediaSource(e));
+            added++;
+        }
+        mediaSelected.clear();
+        AppLog.i("media", "添加媒体到待发送 " + mediaCategory.label
+                + " 新增 " + added + " 重复跳过 " + dup);
+        toast("已添加 " + added + " 个" + mediaCategory.noun
+                + (dup > 0 ? "，跳过已在列表中的 " + dup + " 个" : ""));
+        showSend();
+    }
+
+    private boolean mediaAlreadyPicked(MediaEntry e) {
+        for (Source src : picked) {
+            if (src instanceof Source.FromUri
+                    && e.uri.equals(((Source.FromUri) src).uri())) return true;
+            if (src instanceof Source.FromFile && e.dataPath != null
+                    && e.dataPath.equals(((Source.FromFile) src).file().getAbsolutePath())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Readable real file -> sendfile fast path; otherwise the content Uri
+     * source (ParcelFileDescriptor channel, stream-range fallback in the
+     * engine), so scoped-storage items still transfer correctly.
+     */
+    private Source mediaSource(MediaEntry e) {
+        if (e.dataPath != null) {
+            File f = new File(e.dataPath);
+            if (f.isFile() && f.canRead() && f.length() > 0
+                    && (e.size <= 0 || f.length() == e.size)) {
+                String display = e.relativePath != null && !e.relativePath.isEmpty()
+                        ? e.relativePath + e.name : e.name;
+                return new Source.FromFile(f, display, e.name);
+            }
+        }
+        long mtime = e.dateSec > 0 ? e.dateSec * 1000L : 0;
+        return new Source.FromUri(getContentResolver(), e.uri, e.name, e.size, e.name, mtime);
     }
 
     // ----------------------------------------------------------- App picker
