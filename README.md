@@ -52,8 +52,9 @@ up (turn Bluetooth off and keep the phones close for full speed), and the
 receiver has no internet while joined to the hotspot.
 
 - **Sender, Root/ADB:** hotspot via `cmd wifi start-lohs/start-softap`.
-  The SSID and passphrase can be customized on the send screen
-  (persisted; empty means a random `ShareBridge-XXXX` SSID and 10-char
+  The SSID and passphrase can be customized on the send screen's Direct
+  config or in Settings → Direct 热点 (persisted, applied by every send
+  entry - normal send, connect-only remote files and AI start_share; empty means a random `ShareBridge-XXXX` SSID and 10-char
   passphrase each time; SSID 1-32 UTF-8 bytes, passphrase 8-63
   printable ASCII, validated inline).
   Band (auto/2.4/5/6GHz) and security (WPA2 / WPA3-transition; 6GHz

@@ -93,6 +93,9 @@ public final class DirectHotspot {
         public volatile int frequencyMhz;
         /** Why a preferred path fell back, shown to the user; may be null. */
         public volatile String fallbackNote;
+        /** Whether the running SSID/passphrase are the user's custom values. */
+        public volatile boolean customName;
+        public volatile boolean customPass;
 
         private final PrivShell shell;
         private WifiManager.LocalOnlyHotspotReservation reservation;
@@ -200,6 +203,10 @@ public final class DirectHotspot {
                         a.localOnly ? Method.CMD_LOCAL_ONLY : Method.CMD_TETHERED,
                         a.description, bandwidthPref, shell);
                 s.ip = ip;
+                // Every rung of the ladder passes the same ssid/passphrase,
+                // so these describe the running AP accurately.
+                s.customName = customName;
+                s.customPass = customPass;
                 AppLog.i("direct", "热点已开启 · " + s.method + " · "
                         + a.description + " · " + ip);
                 return s;
@@ -220,6 +227,7 @@ public final class DirectHotspot {
                     Session s = startP2pGroup(ctx, bandwidthPref,
                             plan == DirectConfig.SenderPlan.P2P_LEGACY_THEN_LOCAL,
                             customSsid, customPassphrase);
+                    // startP2pGroup already set these from what actually ran.
                     AppLog.i("direct", "Wi-Fi Direct 组已建立 · "
                             + DirectConfig.frequencyLabel(s.frequencyMhz)
                             + (s.ip != null ? " · " + s.ip : ""));
@@ -233,6 +241,11 @@ public final class DirectHotspot {
         }
         try {
             Session s = startPublicLocalOnly(ctx, bandwidthPref);
+            // The system local-only hotspot names itself; the custom values
+            // were NOT applied, so the flags must not claim otherwise (the UI
+            // derives "本次使用自定义…" from them).
+            s.customName = false;
+            s.customPass = false;
             AppLog.i("direct", "本地热点已开启（频段由系统选择）"
                     + (s.ip != null ? " · " + s.ip : ""));
             if (p2pError != null) {
@@ -342,6 +355,10 @@ public final class DirectHotspot {
                             s.p2pChannel = channel;
                             s.frequencyMhz = freq;
                             s.ip = ip;
+                            // A system-named group does not carry the custom
+                            // values; report what actually runs.
+                            s.customName = !legacy && customGroup != null;
+                            s.customPass = !legacy && DirectConfig.hasCustom(customPassphrase);
                             if (legacy && (DirectConfig.hasCustom(customSsid)
                                     || DirectConfig.hasCustom(customPassphrase))) {
                                 s.fallbackNote = "Android 8-9 为系统命名组，"

@@ -2022,6 +2022,16 @@ public class MainActivity extends Activity {
         }
 
         v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, "Direct 热点", 26, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 6));
+        v.addView(Ui.text(this, "自定义远程连接（Direct）热点的名称和密码，所有发送入口（普通发送、仅建立连接、AI 开始分享）都会使用；留空则每次随机生成。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout directCard = Ui.card(this);
+        addDirectCredentialInputs(directCard);
+        v.addView(directCard);
+
+        v.addView(Ui.spacer(this, 26));
         v.addView(Ui.text(this, "传输", 26, Theme.TEXT, Theme.display()));
         v.addView(Ui.spacer(this, 6));
         v.addView(Ui.text(this, "并行连接数越多，大文件越能吃满带宽；小文件或弱设备用自动更稳。",
@@ -6205,6 +6215,13 @@ public class MainActivity extends Activity {
     }
 
     private void startShare() {
+        // Re-read saved custom hotspot credentials so edits made on the
+        // settings screen (or a previous process) always take effect,
+        // for normal send, connect-only and AI start_share alike.
+        directSsid = prefs.getString("direct_custom_ssid", "");
+        if (directSsid == null) directSsid = "";
+        directPassword = prefs.getString("direct_custom_pass", "");
+        if (directPassword == null) directPassword = "";
         // Empty share is allowed: connect-only session for remote files.
         if (sendTransport.isDirect()) {
             String credError = directCredentialError();
@@ -6498,6 +6515,25 @@ public class MainActivity extends Activity {
                     11, Theme.DARK_DIM);
             link.setGravity(Gravity.CENTER);
             hs.addView(link);
+            hs.addView(Ui.spacer(this, 8));
+            // Only claim "custom" when the running hotspot really uses it;
+            // a fallback already explains itself through fallbackNote, so
+            // stay silent then instead of contradicting it.
+            String credNote;
+            if (directSession.customName || directSession.customPass) {
+                credNote = "本次使用自定义" + (directSession.customName && directSession.customPass
+                        ? "名称和密码" : directSession.customName ? "名称" : "密码");
+            } else if (directSession.fallbackNote != null
+                    && !directSession.fallbackNote.isEmpty()) {
+                credNote = null;
+            } else {
+                credNote = "本次为随机名称和密码 · 可在发送页 Direct 配置或设置里改成自定义";
+            }
+            if (credNote != null) {
+                TextView credText = Ui.text(this, credNote, 11, Theme.DARK_DIM, Theme.body());
+                credText.setGravity(Gravity.CENTER);
+                hs.addView(credText);
+            }
             v.addView(hs);
         }
 
