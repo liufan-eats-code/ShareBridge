@@ -285,6 +285,16 @@ public final class AiClientTest {
         eq(4, AiClient.filterModels(models, " ").size(), "models filter blank all");
         check(AiClient.filterModels(models, "zzz").isEmpty(), "models filter none");
 
+        // Total + idle deadline: keepalive bytes cannot extend total cap.
+        check(!AiClient.deadlineExpired(0L, 180000L, 170000L, 60000L, 179999L),
+                "deadline before total");
+        check(AiClient.deadlineExpired(0L, 180000L, 179000L, 60000L, 180000L),
+                "deadline total despite recent bytes");
+        check(AiClient.deadlineExpired(0L, 180000L, 0L, 60000L, 60000L),
+                "deadline idle no bytes");
+        check(AiClient.remainingMs(1000L, 400L) == 600L, "deadline remaining");
+        check(AiClient.remainingMs(1000L, 1400L) == 0L, "deadline remaining floor");
+
         System.out.println("AiClientTest: " + checks + " checks, "
                 + failures + " failures");
         if (failures > 0) System.exit(1);

@@ -292,6 +292,53 @@ public final class DirectConfig {
         return ReceiverPlan.SPECIFIER;
     }
 
+    /** Receiver hotspot-join failure -> actionable user text. */
+    public static String joinFailureText(Throwable e) {
+        String detail = e == null ? "" : String.valueOf(e.getMessage());
+        return joinFailureText(detail, e instanceof SecurityException);
+    }
+
+    /**
+     * Shared prefix of the permission-refusal text. {@link #joinFailedForPermission}
+     * uses it instead of the caller re-spelling the wording, so the WPA3 retry
+     * decision and the message can never drift apart; DirectConfigTest pins
+     * both. Deliberately no hidden marker: this string is shown to the user.
+     */
+    static final String JOIN_PERMISSION_TEXT = "加入热点失败：系统未授予切换网络所需权限";
+
+    /** Was this failure a missing-permission refusal (retrying WPA3 is futile)? */
+    public static boolean joinFailedForPermission(String message) {
+        return message != null && message.startsWith(JOIN_PERMISSION_TEXT);
+    }
+
+    public static String joinFailureText(String detail, boolean security) {
+        String d = detail == null ? "" : detail;
+        String lower = d.toLowerCase(java.util.Locale.ROOT);
+        String wayOut = "。也可以先在系统 Wi-Fi 设置里手动连接发送端热点，"
+                + "再切到 LAN 局域网模式接收";
+        if (security || lower.contains("change_network_state")
+                || lower.contains("write_settings")
+                || lower.contains("not granted")
+                || lower.contains("permission")) {
+            return JOIN_PERMISSION_TEXT
+                    + "（请更新到包含该权限声明的版本，或在系统设置中检查"
+                    + " ShareBridge 的附近设备/定位权限）" + wayOut;
+        }
+        if (lower.contains("wifi") && (lower.contains("disabled")
+                || lower.contains("not enabled"))) {
+            return "加入热点失败：Wi-Fi 未开启，请先打开 Wi-Fi 后重试" + wayOut;
+        }
+        if (d.trim().isEmpty() || "null".equalsIgnoreCase(d.trim())) {
+            return "加入热点失败：系统未返回具体原因，请确认热点名、密码"
+                    + "和系统弹窗" + wayOut;
+        }
+        // Keep a short provider/system detail, but never surface a raw
+        // permission dump as the whole explanation.
+        String clean = d.replaceAll("\\s+", " ").trim();
+        if (clean.length() > 160) clean = clean.substring(0, 160) + "…";
+        return "加入热点失败：" + clean + wayOut;
+    }
+
     /** WifiP2pManager ActionListener failure reason -> user text. */
     public static String p2pFailureText(int reason) {
         switch (reason) {

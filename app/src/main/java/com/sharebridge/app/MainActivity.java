@@ -6839,8 +6839,9 @@ public class MainActivity extends Activity {
                             @Override public void onLost() { }
                         });
             } catch (Exception e) {
-                setDirectRecvStatus("Wi-Fi Direct 加入失败：" + e.getMessage()
-                        + "，改用热点方式重试…", Theme.TEXT_DIM);
+                String msg = DirectConfig.joinFailureText(e);
+                AppLog.w("direct", "Wi-Fi Direct 加入异常，回退热点方式: " + msg);
+                setDirectRecvStatus(msg + "，改用热点方式重试…", Theme.TEXT_DIM);
                 joinDirectReceiverNow(ssid, pass, false);
             }
             return;
@@ -6858,7 +6859,8 @@ public class MainActivity extends Activity {
                         @Override public void onJoinFailed(final String message) {
                             ui.post(new Runnable() {
                                 @Override public void run() {
-                                    if (!directJoinRetriedWpa3 && !wpa3) {
+                                    if (!directJoinRetriedWpa3 && !wpa3
+                                            && !DirectConfig.joinFailedForPermission(message)) {
                                         // Sender may be WPA3-only (e.g. 6GHz):
                                         // retry once with the SAE specifier.
                                         directJoinRetriedWpa3 = true;
@@ -6869,6 +6871,7 @@ public class MainActivity extends Activity {
                                         return;
                                     }
                                     leaveDirectReceiver();
+                                    AppLog.w("direct", message);
                                     setDirectRecvStatus(message, Theme.AMBER);
                                     toast(message);
                                 }
@@ -6888,7 +6891,11 @@ public class MainActivity extends Activity {
                         }
                     });
         } catch (Exception e) {
-            setDirectRecvStatus("加入热点失败：" + e.getMessage(), Theme.AMBER);
+            String msg = DirectConfig.joinFailureText(e);
+            AppLog.w("direct", msg);
+            leaveDirectReceiver();
+            setDirectRecvStatus(msg, Theme.AMBER);
+            toast(msg);
         }
     }
 

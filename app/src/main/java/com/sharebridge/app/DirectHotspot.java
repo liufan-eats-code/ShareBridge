@@ -645,24 +645,70 @@ public final class DirectHotspot {
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(spec.build())
                 .build();
+        final ConnectivityManager.NetworkCallback[] self = new ConnectivityManager.NetworkCallback[1];
         ConnectivityManager.NetworkCallback callback =
                 new ConnectivityManager.NetworkCallback() {
+                    // Callbacks keep arriving after we give up on this attempt
+                    // (a still-registered request may report onAvailable, then
+                    // onLost, then onUnavailable). Without a one-shot guard the
+                    // UI saw duplicate failures and could retry twice.
+                    private final java.util.concurrent.atomic.AtomicBoolean settled =
+                            new java.util.concurrent.atomic.AtomicBoolean();
+                    /** True only once we really bound to the network. */
+                    private final java.util.concurrent.atomic.AtomicBoolean bound =
+                            new java.util.concurrent.atomic.AtomicBoolean();
+
+                    private boolean claim() { return settled.compareAndSet(false, true); }
+
                     @Override public void onAvailable(Network network) {
-                        try { cm.bindProcessToNetwork(network); }
-                        catch (Exception ignored) { }
+                        if (!claim()) return;
+                        try {
+                            if (!cm.bindProcessToNetwork(network)) {
+                                listener.onJoinFailed(DirectConfig.joinFailureText(
+                                        "系统未能把 ShareBridge 切换到该热点网络",
+                                        false));
+                                unregisterQuietly(cm, self[0]);
+                                return;
+                            }
+                        } catch (Exception e) {
+                            listener.onJoinFailed(DirectConfig.joinFailureText(e));
+                            unregisterQuietly(cm, self[0]);
+                            return;
+                        }
+                        bound.set(true);
                         listener.onJoined(network, gatewayGuess(cm, network));
                     }
 
                     @Override public void onUnavailable() {
-                        listener.onJoinFailed("未能加入热点（密码错误、热点已关或系统弹窗被拒绝）");
+                        if (!claim()) return;
+                        listener.onJoinFailed(DirectConfig.joinFailureText(
+                                "未能加入热点（密码错误、热点已关或系统弹窗被拒绝）",
+                                false));
                     }
 
                     @Override public void onLost(Network network) {
-                        listener.onLost();
+                        // "settled" is also set by a failure, so testing it here
+                        // reported "热点连接已断开" right after a join failure.
+                        // Only a real bind can be lost.
+                        if (bound.get()) listener.onLost();
                     }
                 };
-        cm.requestNetwork(request, callback, 60_000);
+        self[0] = callback;
+        try {
+            cm.requestNetwork(request, callback, 60_000);
+        } catch (Exception e) {
+            // Android 17 throws synchronously here when CHANGE_NETWORK_STATE
+            // is missing; report it through the same user-facing path.
+            listener.onJoinFailed(DirectConfig.joinFailureText(e));
+        }
         return callback;
+    }
+
+    /** Best-effort unregister so a failed attempt stops delivering callbacks. */
+    private static void unregisterQuietly(ConnectivityManager cm,
+                                          ConnectivityManager.NetworkCallback cb) {
+        if (cm == null || cb == null) return;
+        try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
     }
 
     /** Unbinds the process and unregisters the join callback. */
@@ -772,7 +818,7 @@ public final class DirectHotspot {
                 app.registerReceiver(join.receiver, filter);
             }
         } catch (Exception e) {
-            listener.onJoinFailed("Wi-Fi Direct 监听注册失败：" + e.getMessage());
+            listener.onJoinFailed(DirectConfig.joinFailureText(e));
             return join;
         }
 

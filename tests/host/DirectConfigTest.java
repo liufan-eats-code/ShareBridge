@@ -54,6 +54,7 @@ public final class DirectConfigTest {
         testFallbackPlans();
         testProbe();
         testCustomCredentials();
+        testJoinFailureText();
         System.out.println("DirectConfigTest: " + passed + " passed, "
                 + failed + " failed");
         if (failed > 0) System.exit(1);
@@ -360,5 +361,27 @@ public final class DirectConfigTest {
                 "p2p prefixed over 32 rejected");
         check(DirectConfig.ssidError(longName.toString()) == null,
                 "same name fine for cmd wifi");
+    }
+
+    private static void testJoinFailureText() {
+        String perm = DirectConfig.joinFailureText(
+                "com.sharebridge.app was not granted either of these permissions:"
+                        + "android.permission.CHANGE_NETWORK_STATE,"
+                        + "android.permission.WRITE_SETTINGS", true);
+        check(perm.contains("切换网络所需权限"), "join permission friendly");
+        check(perm.contains("手动连接发送端热点"), "join permission way out");
+        check(!perm.contains("CHANGE_NETWORK_STATE"), "join no raw permission dump");
+        check(DirectConfig.joinFailureText(new SecurityException("denied"))
+                .contains("切换网络所需权限"), "join security exception");
+        check(DirectConfig.joinFailureText("", false).contains("未返回具体原因"),
+                "join empty detail");
+        check(DirectConfig.joinFailureText("password mismatch", false)
+                .contains("password mismatch"), "join detail kept short");
+        // The WPA3 retry decision relies on this classifier, so pin it.
+        check(DirectConfig.joinFailedForPermission(perm), "join permission classified");
+        check(!DirectConfig.joinFailedForPermission(
+                DirectConfig.joinFailureText("password mismatch", false)),
+                "join non-permission not classified");
+        check(!DirectConfig.joinFailedForPermission(null), "join null not classified");
     }
 }

@@ -44,6 +44,117 @@ public final class AiClient {
     public static final String DEFAULT_BASE = "https://api.openai.com/v1";
     public static final String DEFAULT_MODEL = "gpt-4o-mini";
     public static final double DEFAULT_TEMPERATURE = 0.7;
+    /** Whole chat ladder cap; streamed keepalives cannot extend it. */
+    static final long CHAT_TOTAL_TIMEOUT_MS = 180_000L;
+    /**
+     * No bytes at all for this long counts as a dead stream. Kept at the old
+     * per-read budget (90s): reasoning models and slow gateways routinely
+     * stay silent that long before the first token, and shortening it would
+     * turn working requests into "请求超时".
+     */
+    static final long CHAT_IDLE_TIMEOUT_MS = 90_000L;
+    static final long MODELS_TOTAL_TIMEOUT_MS = 30_000L;
+
+    public static boolean deadlineExpired(long startedAtMs, long totalMs,
+                                   long lastActivityMs, long idleMs,
+                                   long nowMs) {
+        return nowMs - startedAtMs >= totalMs
+                || nowMs - lastActivityMs >= idleMs;
+    }
+
+    public static long remainingMs(long deadlineMs, long nowMs) {
+        return Math.max(0L, deadlineMs - nowMs);
+    }
+
+    /**
+     * Watchdog for HttpURLConnection: setReadTimeout alone is per-read, so
+     * a gateway trickling reasoning/keepalive bytes can hold a request for
+     * tens of minutes. This enforces both a total deadline and an idle
+     * (no-bytes) deadline by closing the stream and disconnecting.
+     */
+    private static final class RequestGuard {
+        private final HttpURLConnection conn;
+        private final long startedAtMs = System.currentTimeMillis();
+        private final long totalMs;
+        private final long idleMs;
+        private volatile long lastActivityMs = startedAtMs;
+        private volatile boolean expired;
+        private volatile boolean done;
+        private volatile InputStream tracked;
+        private final Thread watcher;
+
+        RequestGuard(HttpURLConnection conn, long totalMs, long idleMs) {
+            this.conn = conn;
+            this.totalMs = totalMs;
+            this.idleMs = idleMs;
+            watcher = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (!done) {
+                        try { Thread.sleep(250L); }
+                        catch (InterruptedException e) { return; }
+                        if (done) return;
+                        if (deadlineExpired(startedAtMs, totalMs,
+                                lastActivityMs, idleMs,
+                                System.currentTimeMillis())) {
+                            expired = true;
+                            InputStream in = tracked;
+                            if (in != null) {
+                                try { in.close(); } catch (Exception ignored) { }
+                            }
+                            try { conn.disconnect(); } catch (Exception ignored) { }
+                            return;
+                        }
+                    }
+                }
+            }, "ai-request-timeout");
+            watcher.setDaemon(true);
+            watcher.start();
+        }
+
+        long deadlineMs() { return startedAtMs + totalMs; }
+        boolean expired() { return expired; }
+        void touch() { lastActivityMs = System.currentTimeMillis(); }
+
+        InputStream wrap(final InputStream in) {
+            if (in == null) return null;
+            tracked = in;
+            touch();
+            return new InputStream() {
+                @Override public int read() throws IOException {
+                    int n = in.read();
+                    if (n >= 0) touch();
+                    return n;
+                }
+                @Override public int read(byte[] b, int off, int len)
+                        throws IOException {
+                    int n = in.read(b, off, len);
+                    if (n > 0) touch();
+                    return n;
+                }
+                @Override public long skip(long n) throws IOException {
+                    long skipped = in.skip(n);
+                    if (skipped > 0) touch();
+                    return skipped;
+                }
+                @Override public int available() throws IOException {
+                    return in.available();
+                }
+                @Override public void close() throws IOException { in.close(); }
+            };
+        }
+
+        AiException timeoutException() {
+            long secs = Math.max(1L, totalMs / 1000L);
+            return new AiException("请求超时（超过 " + secs
+                    + " 秒总时限或长时间无数据），已停止等待，"
+                    + "可检查网络/接口后重试", 0);
+        }
+
+        void close() {
+            done = true;
+            watcher.interrupt();
+        }
+    }
 
     public static final class Config {
         public String baseUrl = DEFAULT_BASE;
@@ -97,12 +208,14 @@ public final class AiClient {
      */
     public static List<String> fetchModels(Config cfg) throws AiException {
         HttpURLConnection conn = null;
+        RequestGuard guard = null;
         try {
             URL url = new URL(modelsEndpointFor(cfg.baseUrl));
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(15000);
+            guard = new RequestGuard(conn, MODELS_TOTAL_TIMEOUT_MS, 15000L);
             conn.setRequestProperty("Accept", "application/json");
             String key = cfg.apiKey == null ? "" : cfg.apiKey.trim();
             if (!key.isEmpty()) {
@@ -110,15 +223,18 @@ public final class AiClient {
             }
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                String err = readAll(conn.getErrorStream(), 8192);
+                String err = readAll(guard.wrap(conn.getErrorStream()), 8192);
                 throw new AiException(modelsHttpErrorText(code, err, key.isEmpty()), code);
             }
-            return parseModels(readAll(conn.getInputStream(), 4 * 1024 * 1024));
+            return parseModels(readAll(guard.wrap(conn.getInputStream()),
+                    4 * 1024 * 1024));
         } catch (AiException e) {
             throw e;
         } catch (IOException e) {
+            if (guard != null && guard.expired()) throw guard.timeoutException();
             throw new AiException("网络错误：" + friendlyIo(e), 0);
         } finally {
+            if (guard != null) guard.close();
             if (conn != null) conn.disconnect();
         }
     }
@@ -418,13 +534,14 @@ public final class AiClient {
                                          DeltaListener listener, boolean useTools)
             throws AiException {
         AiException last = null;
+        long deadlineMs = System.currentTimeMillis() + CHAT_TOTAL_TIMEOUT_MS;
         boolean[][] attempts = {{true, true}, {true, false}, {false, false}};
         for (int i = 0; i < attempts.length; i++) {
             boolean stream = attempts[i][0];
             boolean temp = attempts[i][1];
             try {
                 ChatResult result = chatOnce(cfg, messages, listener,
-                        stream, temp, useTools);
+                        stream, temp, useTools, deadlineMs);
                 boolean hasContent = result.content != null
                         && !result.content.trim().isEmpty();
                 if (hasContent || (useTools && result.hasToolCalls())) return result;
@@ -437,11 +554,15 @@ public final class AiClient {
                     throw new AiException(TOOLS_UNSUPPORTED + "：该接口不支持工具调用（"
                             + e.getMessage() + "）", 400);
                 }
-                boolean retryable = (e.httpCode == 400
+                boolean timedOut = e.getMessage() != null
+                        && e.getMessage().contains("请求超时");
+                boolean retryable = !timedOut
+                        && remainingMs(deadlineMs, System.currentTimeMillis()) > 0
+                        && ((e.httpCode == 400
                         && shouldRetryWithoutParams(e.getMessage()))
                         || (stream && e.httpCode == 0
                             && e.getMessage() != null
-                            && e.getMessage().contains("空回复"));
+                            && e.getMessage().contains("空回复")));
                 if (!retryable || i == attempts.length - 1) throw e;
             }
         }
@@ -461,15 +582,23 @@ public final class AiClient {
     private static ChatResult chatOnce(Config cfg, List<Msg> messages,
                                        DeltaListener listener,
                                        boolean stream, boolean includeTemperature,
-                                       boolean useTools)
+                                       boolean useTools, long deadlineMs)
             throws AiException {
         HttpURLConnection conn = null;
+        RequestGuard guard = null;
         try {
+            long remaining = remainingMs(deadlineMs, System.currentTimeMillis());
+            if (remaining <= 0) {
+                throw new AiException("请求超时（超过 "
+                        + (CHAT_TOTAL_TIMEOUT_MS / 1000L)
+                        + " 秒总时限），已停止等待，可检查网络/接口后重试", 0);
+            }
             URL url = new URL(cfg.endpoint());
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(90000);
+            conn.setConnectTimeout((int) Math.min(15000L, remaining));
+            conn.setReadTimeout((int) Math.min(CHAT_IDLE_TIMEOUT_MS, remaining));
+            guard = new RequestGuard(conn, remaining, CHAT_IDLE_TIMEOUT_MS);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "text/event-stream, application/json");
@@ -486,10 +615,10 @@ public final class AiClient {
 
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
-                String err = readAll(conn.getErrorStream(), 8192);
+                String err = readAll(guard.wrap(conn.getErrorStream()), 8192);
                 throw new AiException(httpErrorText(code, err), code);
             }
-            InputStream in = conn.getInputStream();
+            InputStream in = guard.wrap(conn.getInputStream());
             if (stream) {
                 return readStreamOrJsonResult(in, listener);
             }
@@ -500,10 +629,17 @@ public final class AiClient {
             }
             return result;
         } catch (AiException e) {
+            if (guard != null && guard.expired()
+                    && (e.getMessage() == null
+                            || !e.getMessage().contains("请求超时"))) {
+                throw guard.timeoutException();
+            }
             throw e;
         } catch (IOException e) {
+            if (guard != null && guard.expired()) throw guard.timeoutException();
             throw new AiException("网络错误：" + friendlyIo(e), 0);
         } finally {
+            if (guard != null) guard.close();
             if (conn != null) conn.disconnect();
         }
     }

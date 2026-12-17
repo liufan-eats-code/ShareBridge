@@ -90,7 +90,11 @@ receiver has no internet while joined to the hotspot.
   is the sender), falling back to `WifiNetworkSpecifier` +
   `requestNetwork` (confirm the system join dialog; the process binds
   to that network) when the P2P join fails. Other names use the
-  specifier directly. Discovery uses the sender's broadcast beacon
+  specifier directly (the manifest declares
+  `CHANGE_NETWORK_STATE`, which `requestNetwork` /
+  `bindProcessToNetwork` require on current Android; join failures are
+  reported in plain language with a manual-join + LAN fallback).
+  Discovery uses the sender's broadcast beacon
   plus unicast probes to the gateway/group-owner IP (broadcast is not
   always forwarded on P2P/hotspot subnets; the sender answers probes
   with the same public beacon). It then connects automatically
