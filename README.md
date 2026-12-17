@@ -52,17 +52,22 @@ up (turn Bluetooth off and keep the phones close for full speed), and the
 receiver has no internet while joined to the hotspot.
 
 - **Sender, Root/ADB:** hotspot via `cmd wifi start-lohs/start-softap`.
-  The SSID and passphrase can be customized on the send screen's Direct
-  config or in Settings → Direct 热点 (persisted, applied by every send
-  entry - normal send, connect-only remote files and AI start_share; empty means a random `ShareBridge-XXXX` SSID and 10-char
-  passphrase each time; SSID 1-32 UTF-8 bytes, passphrase 8-63
-  printable ASCII, validated inline).
   Band (auto/2.4/5/6GHz) and security (WPA2 / WPA3-transition; 6GHz
   forces WPA3) are selectable and degrade automatically on failure
   (tethered hotspot, then WPA2, then any band), finally falling back to
-  the public local-only hotspot API. Channel width (20/40/80/160MHz) has
-  no `cmd wifi` knob - the picker records a preference, the framework /
-  driver decides the actual width from band and channel.
+  the public local-only hotspot API.
+- **Custom SSID/passphrase.** Editable on the send screen's Direct config
+  or in Settings → Direct 热点 - one pair of values, one set of keys
+  (`direct_custom_ssid` / `direct_custom_pass`), applied by every send
+  entry (normal send, connect-only remote files, AI `start_share`). Empty
+  means a random `ShareBridge-XXXX` SSID and 10-char passphrase each time;
+  SSID 1-32 UTF-8 bytes, passphrase 8-63 printable ASCII, validated
+  inline. The waiting screen states whether the running hotspot actually
+  used them: a system local-only fallback and an Android 8-9 system-named
+  P2P group both ignore custom values, and say so. Channel width
+  (20/40/80/160MHz) has no `cmd wifi` knob - the picker records a
+  preference, the framework / driver decides the actual width from band
+  and channel.
 - **Sender, normal:** Wi-Fi Direct group first - on Android 10+ the
   group is named `DIRECT-SB-XXXX` and the 5GHz group-owner band is
   requested (`WifiP2pConfig.Builder.setGroupOperatingBand`); the
