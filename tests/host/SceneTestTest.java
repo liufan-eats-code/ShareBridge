@@ -166,6 +166,51 @@ public final class SceneTestTest {
                 "report admits unknown link");
 
         ok(SceneTest.parameterRows().length >= 10, "parameter rows");
+
+        // One-tap app diff decisions.
+        ok(SceneTest.decideApp(false, 0, 10, true, false)
+                == SceneTest.AppDiff.TRANSFER_INSTALL, "not installed installs");
+        ok(SceneTest.decideApp(true, 9, 10, true, false)
+                == SceneTest.AppDiff.TRANSFER_UPDATE, "older updates");
+        ok(SceneTest.decideApp(true, 10, 10, true, false)
+                == SceneTest.AppDiff.TRANSFER_DATA_DIFF,
+                "same version + data diffs at file level");
+        ok(SceneTest.decideApp(true, 10, 10, false, false)
+                == SceneTest.AppDiff.SKIP_IDENTICAL,
+                "same version no data skips");
+        ok(SceneTest.decideApp(true, 10, 10, true, true)
+                == SceneTest.AppDiff.SKIP_SAME_VERSION,
+                "opt-in same-version skip");
+        ok(SceneTest.decideApp(true, 11, 10, true, false)
+                == SceneTest.AppDiff.TRANSFER_DOWNGRADE, "newer warns downgrade");
+        ok(SceneTest.decideApp(true, 10, 0, true, false)
+                == SceneTest.AppDiff.TRANSFER_UNKNOWN, "unknown version transfers");
+        ok(SceneTest.appSkipsTransfer(SceneTest.AppDiff.SKIP_IDENTICAL),
+                "skip identical skips bytes");
+        ok(!SceneTest.appSkipsTransfer(SceneTest.AppDiff.TRANSFER_DATA_DIFF),
+                "data diff moves bytes");
+        ok(SceneTest.appDiffLabel(SceneTest.AppDiff.SKIP_SAME_VERSION)
+                .contains("跳过"), "skip label");
+        ok(SceneTest.stageForPhase("installing") == SceneTest.Stage.INSTALLING,
+                "installing stage");
+        ok(SceneTest.stageForPhase("restoring") == SceneTest.Stage.RESTORING,
+                "restoring stage");
+
+        // App outcome folds into the report.
+        r.appCount = 3;
+        r.appInstallOk = 2;
+        r.appInstallFail = 0;
+        r.appRestoreOk = 1;
+        r.appRestorePartial = 1;
+        r.appRestoreFail = 0;
+        r.appSkipped = 1;
+        r.appLines = "示例应用：安装成功";
+        String appText = SceneTest.formatReport(r);
+        ok(appText.contains("一键传输应用：3 个"), "report app count");
+        ok(appText.contains("安装成功 2"), "report install ok");
+        ok(appText.contains("部分还原 1"), "report restore partial");
+        ok(appText.contains("跳过 1"), "report app skipped");
+        ok(appText.contains("示例应用：安装成功"), "report app lines");
         System.out.println("SceneTestTest OK (" + checks + " checks)");
     }
 }

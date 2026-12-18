@@ -251,6 +251,22 @@ public final class TransferEngine {
         }
     }
 
+    /** One app bundle announced in a Scene manifest (APP line). */
+    public static final class SceneApp {
+        public final String pkg;
+        public final String label;
+        public final String versionName;
+        public final long versionCode;
+        /** Comma-separated bundle data dirs carried, or "" for APK only. */
+        public final String dirsCsv;
+        public SceneApp(String pkg, String label, String versionName,
+                        long versionCode, String dirsCsv) {
+            this.pkg = pkg; this.label = label; this.versionName = versionName;
+            this.versionCode = versionCode; this.dirsCsv = dirsCsv;
+        }
+        public boolean hasDataDirs() { return dirsCsv != null && !dirsCsv.isEmpty(); }
+    }
+
     // ---------------------------------------------------------------- sender
 
     public static final class Share implements Runnable {
@@ -368,6 +384,43 @@ public final class TransferEngine {
             if (sceneStartNanos == 0) return 0;
             long end = sceneEndNanos != 0 ? sceneEndNanos : System.nanoTime();
             return (end - sceneStartNanos) / 1e9;
+        }
+
+        /** Cached APP announcements; the manifest stage is the only moment
+         *  the bundle sources are guaranteed readable (the content grants
+         *  may be gone once the session ends). */
+        private volatile List<SceneApp> sceneAppsCache;
+
+        /** App bundles in this share, parsed from their meta.json sources. */
+        public List<SceneApp> sceneApps() {
+            List<SceneApp> cached = sceneAppsCache;
+            if (cached != null) return cached;
+            List<SceneApp> out = new ArrayList<>();
+            for (Source src : sources) {
+                if (AppBundle.bundlePackageOfRel(src.relPath()) == null) continue;
+                try {
+                    java.io.InputStream in = src.openStream();
+                    java.io.ByteArrayOutputStream bos =
+                            new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    in.close();
+                    AppBundle.Meta meta = AppBundle.Meta.parse(
+                            new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                    StringBuilder dirs = new StringBuilder();
+                    for (java.util.Map.Entry<String, Boolean> e
+                            : meta.dirs.entrySet()) {
+                        if (!Boolean.TRUE.equals(e.getValue())) continue;
+                        if (dirs.length() > 0) dirs.append(',');
+                        dirs.append(e.getKey());
+                    }
+                    out.add(new SceneApp(meta.pkg, meta.label, meta.versionName,
+                            meta.versionCode, dirs.toString()));
+                } catch (Exception ignored) { }
+            }
+            sceneAppsCache = out;
+            return out;
         }
 
         private void sceneSample() {
@@ -837,6 +890,14 @@ public final class TransferEngine {
                 if (sceneMode && peerScene) {
                     ch.send("SCENE 1 workers=" + SceneTest.WORKERS
                             + " chunk=" + SceneTest.CHUNK_BYTES);
+                    // Announce app bundles up front so the receiver can
+                    // decide per-app diff/skip at manifest time.
+                    for (SceneApp app : sceneApps()) {
+                        ch.send("APP " + app.pkg + " " + app.versionCode + " "
+                                + Fmt.escape(app.label) + " "
+                                + Fmt.escape(app.versionName) + " "
+                                + (app.dirsCsv.isEmpty() ? "-" : app.dirsCsv));
+                    }
                 }
                 if (peerSupportsRemote) {
                     RemoteFiles.Provider rp = remoteProvider;
@@ -1243,6 +1304,10 @@ public final class TransferEngine {
         private volatile Boolean sceneKeepAlive;
         private volatile Thread sceneCtlReader;
         private volatile String sceneNote = "";
+        /** App bundles announced by the sender (APP lines, scene only). */
+        public final List<SceneApp> sceneApps = new ArrayList<>();
+        /** Rel-path prefixes skipped wholesale (same-version apps). */
+        private final List<String> sceneSkipPrefixes = new ArrayList<>();
 
         public Pull(String host, int port, String code, File saveDir, String deviceName, Listener l) {
             this(host, port, code, saveDir, deviceName, 0, l);
@@ -1278,6 +1343,11 @@ public final class TransferEngine {
         public long sceneResumedBytes() { return sceneResumedBytes.get(); }
         public SceneTest.SpeedCurve sceneCurve() { return sceneCurve; }
         public String sceneNote() { return sceneNote; }
+        /** Skip every item under these rel prefixes without moving bytes. */
+        public void setSceneSkipPrefixes(java.util.Collection<String> prefixes) {
+            sceneSkipPrefixes.clear();
+            if (prefixes != null) sceneSkipPrefixes.addAll(prefixes);
+        }
         /** Bytes that actually crossed the wire (excludes skip/resume). */
         public long sceneMovedBytes() {
             return Math.max(0, stats.bytes.get()
@@ -1407,8 +1477,20 @@ public final class TransferEngine {
                 if (!isHex(token, 32)) throw new IOException("会话令牌格式无效");
 
                 String dirsLine = ctl.readRequired();
-                while (dirsLine.startsWith("REMOTE ") || dirsLine.startsWith("SCENE ")) {
-                    if (dirsLine.startsWith("SCENE ")) {
+                while (dirsLine.startsWith("REMOTE ") || dirsLine.startsWith("SCENE ")
+                        || dirsLine.startsWith("APP ")) {
+                    if (dirsLine.startsWith("APP ")) {
+                        String[] ap = dirsLine.split(" ");
+                        if (sceneApps.size() < 4096 && ap.length >= 6
+                                && AppBundle.isValidPackage(ap[1])) {
+                            long vc = 0;
+                            try { vc = Long.parseLong(ap[2]); }
+                            catch (NumberFormatException ignored) { }
+                            sceneApps.add(new SceneApp(ap[1],
+                                    Fmt.unescape(ap[3]), Fmt.unescape(ap[4]), vc,
+                                    "-".equals(ap[5]) ? "" : ap[5]));
+                        }
+                    } else if (dirsLine.startsWith("SCENE ")) {
                         peerScene = true;
                         AppLog.i("scene", "对方支持 Scene 模式 · " + dirsLine);
                     } else {
@@ -1710,9 +1792,33 @@ public final class TransferEngine {
          * be arriving via HASH lines, so candidates wait briefly for them.
          */
         private void sceneVerifyDiff(LineChannel ctl) {
+            // Whole-app skips (same version, decided at confirm time):
+            // no byte moves, sender is told via SKIP + DONE per item.
+            if (!sceneSkipPrefixes.isEmpty()) {
+                for (Item it : items) {
+                    String rel = Fmt.unescape(it.rel);
+                    boolean skip = false;
+                    for (String prefix : sceneSkipPrefixes) {
+                        if (rel.startsWith(prefix)) { skip = true; break; }
+                    }
+                    if (!skip) continue;
+                    sceneSkip.add(it.index);
+                    it.done.set(it.size);
+                    it.verified = true;
+                    stats.add(it.size);
+                    sceneSkippedBytes.addAndGet(it.size);
+                    listener.onItemDone(it);
+                    try {
+                        ctl.send("SKIP " + it.index + " " + it.size);
+                        ctl.send("DONE " + it.index);
+                    } catch (IOException ignored) { }
+                }
+                AppLog.i("scene", "整包跳过同版本应用文件 · 前缀 "
+                        + sceneSkipPrefixes.size() + " 个");
+            }
             final List<Item> candidates = new ArrayList<>();
             for (Item it : items) {
-                if (it.size == 0) continue;
+                if (it.size == 0 || sceneSkip.contains(it.index)) continue;
                 try {
                     File dest = checkedDest(it.rel);
                     if (dest.isFile() && dest.length() == it.size) {

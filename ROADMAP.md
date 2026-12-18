@@ -62,6 +62,12 @@ Root path or command.
   WakeLock + Wi-Fi low-latency lock, Scene stage copy, and a copyable
   result report (average/peak speed, 10%/50%/90% cumulative averages,
   actual link facts when readable, skipped/resumed bytes).
+- One-tap app transfer inside the section: same picker and bundle as
+  normal mode, carried by the Scene session; manifest `APP` lines give
+  a per-app diff decision at confirm time (install / update / file-
+  level data diff / same-version skip, opt-in wholesale skip), stable
+  staging for diff + resume, install-then-restore inside the section
+  state machine, app outcome folded into the test report.
 - Follow-ups if it proves out: promote the winning defaults (Direct +
   5GHz, foreground keep-alive, connection reuse, diff/resume) into the
   normal send/receive paths; root-daemon data plane remains the large

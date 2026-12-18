@@ -154,6 +154,12 @@ falls back to manifest hashes and per-chunk connections, and says so.
   (identical file already present, followed by the usual `DONE`) and
   `RESUMED <index> <bytes>` (bytes reused from a `.part` bitmap) on the
   control channel. Older senders ignore unknown control lines.
+- **App announcement**: a Scene sender with app bundles in the share
+  emits one `APP <pkg> <versionCode> <escapedLabel> <escapedVersionName>
+  <dirsCsv|->` line per bundle after the `SCENE` line (before `DIRS`),
+  parsed from each bundle's `meta.json`. The receiver uses it for the
+  per-app diff decision at confirm time; same-version apps it skips
+  wholesale are reported with the usual per-item `SKIP` + `DONE`.
 - Resume state is receiver-local: `<name>.part` plus a
   `<name>.part.bitmap` sidecar (`SBSCENE1 <size> <chunk> <sha256|-> <hex>`)
   in the destination directory. Normal-mode receives still delete any

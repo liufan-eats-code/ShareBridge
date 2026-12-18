@@ -641,6 +641,13 @@ public final class AppBundle {
          */
         public String keepPath = null;
         public final List<String> lines = new ArrayList<>();
+        // Per-app outcome counters for the Scene test report.
+        public int installOk;
+        public int installFail;
+        public int restoreOk;
+        public int restorePartial;
+        public int restoreFail;
+        public int skippedApps;
 
         public String text() {
             StringBuilder b = new StringBuilder();
@@ -726,6 +733,20 @@ public final class AppBundle {
     public static RestoreResult restoreAll(File stageDir, PrivShell shell,
                                            PrivilegeMode mode, int level,
                                            Progress progress) {
+        return restoreAll(stageDir, shell, mode, level, progress, null);
+    }
+
+    /**
+     * Like {@link #restoreAll(File, PrivShell, PrivilegeMode, int, Progress)}
+     * but only bundles whose package is in {@code onlyPkgs} are installed /
+     * restored (null = all). Scene app transfer uses a stable staging dir
+     * for diff/resume, so bundles left over from earlier sessions must not
+     * be reinstalled; skipped packages are counted, not touched.
+     */
+    public static RestoreResult restoreAll(File stageDir, PrivShell shell,
+                                           PrivilegeMode mode, int level,
+                                           Progress progress,
+                                           java.util.Collection<String> onlyPkgs) {
         RestoreResult result = new RestoreResult();
         if (level < 1 || shell == null) {
             result.allOk = false;
@@ -751,11 +772,16 @@ public final class AppBundle {
         // into position, only then move on to the next app. One app
         // failing never blocks the others.
         for (BundleInfo bundle : bundles) {
+            if (onlyPkgs != null && !onlyPkgs.contains(bundle.meta.pkg)) {
+                result.skippedApps++;
+                continue;
+            }
             try {
                 restoreOne(bundle, shell, level, progress, result);
             } catch (Exception e) {
                 result.allOk = false;
                 result.keepStaging = true;
+                result.restoreFail++;
                 result.lines.add(bundle.meta.pkg + "：恢复失败 - " + e.getMessage()
                         + "；未完成放置，数据保留在暂存目录");
             }
@@ -787,12 +813,15 @@ public final class AppBundle {
             if (detail.length() > 300) detail = detail.substring(0, 300);
             result.allOk = false;
             result.keepStaging = true;
+            result.installFail++;
+            result.restoreFail++;
             AppLog.e("app", pkg + " 安装失败，数据目录未放置");
             result.lines.add(label + "（" + pkg + "）：安装失败"
                     + (detail.isEmpty() ? "（" + pm.describe() + "）" : "：" + detail)
                     + "；数据目录未放置，保留在暂存目录");
             return;
         }
+        result.installOk++;
         AppLog.i("app", pkg + " 安装成功（" + apkFiles.size() + " 个 APK）");
         result.lines.add(label + "（" + pkg + "）：安装成功"
                 + (apkFiles.size() > 1 ? "（含 " + (apkFiles.size() - 1) + " 个 split）" : ""));
@@ -802,6 +831,7 @@ public final class AppBundle {
         if (level >= 2 && uid <= 0) {
             result.allOk = false;
             result.keepStaging = true;
+            result.restoreFail++;
             result.lines.add("  安装后取不到应用 uid，数据目录未放置，保留在暂存目录");
             return;
         }
@@ -881,6 +911,9 @@ public final class AppBundle {
                         ? "；shell 身份无法修正属主/SELinux（外部目录一般不受影响）" : ""));
         AppLog.i("app", pkg + " 数据目录已放置 " + restored.size() + " 个"
                 + (notRestored.isEmpty() ? "" : "，未放置 " + notRestored.size() + " 个"));
+        if (notRestored.isEmpty()) result.restoreOk++;
+        else if (!restored.isEmpty()) result.restorePartial++;
+        else result.restoreFail++;
         if (!notRestored.isEmpty()) {
             result.keepStaging = true;
             result.lines.add("  未放置：" + join(notRestored, "；")

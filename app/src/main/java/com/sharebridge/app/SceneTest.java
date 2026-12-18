@@ -120,6 +120,8 @@ public final class SceneTest {
         CONFIRMING("confirming", "等待对方确认…"),
         VERIFYING("verifying", "正在校验文件差异…"),
         TRANSFERRING("transferring", "传输中…"),
+        INSTALLING("installing", "正在安装应用…"),
+        RESTORING("restoring", "正在还原应用数据…"),
         VERIFY_DONE("verifying_done", "校验完成"),
         DONE("done", "完成"),
         STOPPED("stopped", "已停止");
@@ -136,6 +138,8 @@ public final class SceneTest {
         if ("peer-request".equals(phase) || "confirm".equals(phase)) return Stage.CONFIRMING;
         if ("verifying".equals(phase)) return Stage.VERIFYING;
         if ("sending".equals(phase) || "transferring".equals(phase)) return Stage.TRANSFERRING;
+        if ("installing".equals(phase)) return Stage.INSTALLING;
+        if ("restoring".equals(phase)) return Stage.RESTORING;
         if ("preparing".equals(phase)) return Stage.PREPARING;
         return Stage.PREPARING;
     }
@@ -239,6 +243,71 @@ public final class SceneTest {
             return Diff.RESUME_PARTIAL;
         }
         return Diff.TRANSFER;
+    }
+
+    // ------------------------------------------------------- app diff rule
+
+    /** Per-app decision at manifest time (Scene one-tap app transfer). */
+    public enum AppDiff {
+        /** Not installed locally: transfer, install, restore data. */
+        TRANSFER_INSTALL,
+        /** Installed older version: transfer, update-install, restore. */
+        TRANSFER_UPDATE,
+        /** Same version but bundle carries data: file-level diff decides
+         *  which bytes move; install + restore still run. */
+        TRANSFER_DATA_DIFF,
+        /** Same version, no data dirs: nothing to move or restore. */
+        SKIP_IDENTICAL,
+        /** Same version + data, user opted to skip same-version apps. */
+        SKIP_SAME_VERSION,
+        /** Local version is newer: transfer, but install may be refused
+         *  as a downgrade (privileged tiers pass -d). */
+        TRANSFER_DOWNGRADE,
+        /** Sender version unknown (older peer, no APP line): transfer. */
+        TRANSFER_UNKNOWN
+    }
+
+    /**
+     * App-level diff. Version equality alone never proves data equality,
+     * so a same-version app carrying data dirs still transfers at
+     * file-level diff granularity (identical files skipped by hash in
+     * the stable staging dir) unless the user explicitly opted to skip
+     * same-version apps. Only a same-version, data-less bundle is
+     * skipped automatically.
+     */
+    public static AppDiff decideApp(boolean installed, long localVersionCode,
+                                    long incomingVersionCode,
+                                    boolean hasDataDirs,
+                                    boolean skipSameVersion) {
+        if (incomingVersionCode <= 0) return AppDiff.TRANSFER_UNKNOWN;
+        if (!installed) return AppDiff.TRANSFER_INSTALL;
+        if (localVersionCode < incomingVersionCode) return AppDiff.TRANSFER_UPDATE;
+        if (localVersionCode > incomingVersionCode) return AppDiff.TRANSFER_DOWNGRADE;
+        if (!hasDataDirs) return AppDiff.SKIP_IDENTICAL;
+        return skipSameVersion ? AppDiff.SKIP_SAME_VERSION
+                : AppDiff.TRANSFER_DATA_DIFF;
+    }
+
+    public static boolean appSkipsTransfer(AppDiff d) {
+        return d == AppDiff.SKIP_IDENTICAL || d == AppDiff.SKIP_SAME_VERSION;
+    }
+
+    /** One-line manifest-stage explanation shown per app. */
+    public static String appDiffLabel(AppDiff d) {
+        switch (d) {
+            case TRANSFER_INSTALL: return "将传输 · 本机未安装，传完安装并还原数据";
+            case TRANSFER_UPDATE: return "将传输 · 本机版本较旧，传完更新安装并还原数据";
+            case TRANSFER_DATA_DIFF:
+                return "将传输差异 · 同版本已安装，相同文件按哈希跳过，"
+                        + "只传变化文件，传完安装并还原数据";
+            case SKIP_IDENTICAL: return "跳过 · 同版本已安装且无数据目录，无需传输";
+            case SKIP_SAME_VERSION:
+                return "跳过 · 同版本已安装（你已开启同版本跳过，数据差异不传输）";
+            case TRANSFER_DOWNGRADE:
+                return "将传输 · 本机版本更新，降级安装可能被系统拒绝"
+                        + "（ADB/Root 带 -d，普通档大概率失败）";
+            default: return "将传输 · 对方未提供版本信息，无法预判差异";
+        }
     }
 
     // --------------------------------------------------------- resume bitmap
@@ -456,6 +525,16 @@ public final class SceneTest {
         public String bandwidthNote = "";
         public String degradedNote = "";
         public String destDir = "";
+        // One-tap app transfer outcome (appCount 0 = not an app session).
+        public int appCount;
+        public int appInstallOk;
+        public int appInstallFail;
+        public int appRestoreOk;
+        public int appRestorePartial;
+        public int appRestoreFail;
+        public int appSkipped;
+        /** Per-app detail lines, appended verbatim when present. */
+        public String appLines = "";
 
         public double avgBps() {
             return seconds > 0 ? movedBytes / seconds : 0;
@@ -498,6 +577,18 @@ public final class SceneTest {
         if (r.destDir != null && !r.destDir.isEmpty()) {
             b.append("落盘目录：").append(r.destDir).append('\n');
         }
+        if (r.appCount > 0) {
+            b.append("一键传输应用：").append(r.appCount).append(" 个 · 安装成功 ")
+                    .append(r.appInstallOk).append(" · 安装失败 ")
+                    .append(r.appInstallFail).append(" · 数据还原成功 ")
+                    .append(r.appRestoreOk).append(" · 部分还原 ")
+                    .append(r.appRestorePartial).append(" · 还原失败 ")
+                    .append(r.appRestoreFail).append(" · 跳过 ")
+                    .append(r.appSkipped).append('\n');
+            if (r.appLines != null && !r.appLines.isEmpty()) {
+                b.append(r.appLines).append('\n');
+            }
+        }
         if (r.degradedNote != null && !r.degradedNote.isEmpty()) {
             b.append("降级说明：").append(r.degradedNote).append('\n');
         }
@@ -519,6 +610,7 @@ public final class SceneTest {
             {"差异", "只传差异：同名同大小同哈希跳过"},
             {"续传", ".part 位图续传，断开重连只补缺失 chunk"},
             {"落盘", "Downloads/ShareBridge"},
+            {"应用", "一键传输应用：差异跳过、装好立刻还原数据与软链"},
             {"保活", "前台服务 + WakeLock + Wi-Fi 低延迟锁，离开界面继续传"},
         };
     }

@@ -5337,7 +5337,14 @@ public class MainActivity extends Activity {
         appFilter = "";
         clear();
         LinearLayout v = Ui.column(this);
-        v.addView(header("发送 · 一键传输应用", this::showSend));
+        v.addView(header(pickerReturnScene
+                        ? "Scene 测试 · 一键传输应用" : "发送 · 一键传输应用",
+                () -> {
+                    if (pickerReturnScene) {
+                        pickerReturnScene = false;
+                        showSceneTest();
+                    } else showSend();
+                }));
         v.addView(Ui.spacer(this, 18));
         v.addView(Ui.eyebrow(this, "APPS — FULL DATA"));
         v.addView(Ui.spacer(this, 10));
@@ -5718,7 +5725,10 @@ public class MainActivity extends Activity {
                                 msg.append("；已在列表中跳过 ").append(already.size()).append(" 个");
                             }
                             toast(msg.toString());
-                            showSend();
+                            if (pickerReturnScene) {
+                                pickerReturnScene = false;
+                                showSceneTest();
+                            } else showSend();
                         }
                     });
                 } catch (final Exception e) {
@@ -7053,6 +7063,13 @@ public class MainActivity extends Activity {
                 qrHostsLeft.clear();
                 if (!sceneSending && (sceneActive || sceneFinished)
                         && pull != null && pull.sceneMode()) {
+                    if (ok && pullBundleRestoreActive && pullStageDir != null
+                            && !pullBundlePkgs.isEmpty()) {
+                        // Scene one-tap apps: install + restore inside the
+                        // section state machine, then build the report.
+                        restoreAppBundles(msg);
+                        return;
+                    }
                     if (ok) exportReceived();
                     finishScene(ok, msg, false);
                     return;
@@ -7125,6 +7142,19 @@ public class MainActivity extends Activity {
      * anything was not placed, and its path is reported.
      */
     private void restoreAppBundles(final String baseMsg) {
+        if (sceneActive && sceneAppCount > 0
+                && sceneAppSkippedPkgs.size() >= sceneAppCount) {
+            AppBundle.RestoreResult r = new AppBundle.RestoreResult();
+            r.skippedApps = sceneAppSkippedPkgs.size();
+            for (String pkg : sceneAppSkippedPkgs) {
+                r.lines.add(pkg + "：同版本已安装，整包跳过");
+            }
+            sceneAppResult = r;
+            pullBundleRestoreActive = false;
+            pullStageDir = null;
+            finishScene(true, baseMsg, false);
+            return;
+        }
         final File stage = pullStageDir;
         final PrivilegeMode mode = recvMode;
         if (phaseText != null) {
@@ -7137,10 +7167,23 @@ public class MainActivity extends Activity {
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (phaseText != null) phaseText.setText(message);
+                        if (sceneActive) {
+                            sceneStageLabel = message.contains("放置")
+                                    ? SceneTest.Stage.RESTORING.label
+                                    : SceneTest.Stage.INSTALLING.label;
+                            SceneTransferService.update(MainActivity.this,
+                                    "Scene 测试 · 接收",
+                                    sceneStageLabel + " " + message, -1);
+                        }
                     }
                 });
             }
         };
+        if (sceneActive) {
+            sceneStageLabel = SceneTest.Stage.INSTALLING.label;
+            SceneTransferService.update(this, "Scene 测试 · 接收",
+                    sceneStageLabel, -1);
+        }
         new Thread(new Runnable() {
             @Override public void run() {
                 final AppBundle.RestoreResult result;
@@ -7154,8 +7197,13 @@ public class MainActivity extends Activity {
                         result.keepStaging = true;
                         result.lines.add(err + "，未安装、未放置数据目录");
                     } else {
+                        java.util.Set<String> only = null;
+                        if (sceneActive) {
+                            only = new java.util.LinkedHashSet<>(pullBundlePkgs);
+                            only.removeAll(sceneAppSkippedPkgs);
+                        }
                         result = AppBundle.restoreAll(stage, shellFor(mode), mode,
-                                levelFor(mode), progress);
+                                levelFor(mode), progress, only);
                     }
                 }
                 AppLog.i("app", "应用安装与数据放置结束 · 模式 " + mode
@@ -7163,6 +7211,17 @@ public class MainActivity extends Activity {
                         + (result.keepStaging ? " · 数据包已保留" : ""));
                 ui.post(new Runnable() {
                     @Override public void run() {
+                        if (sceneActive) {
+                            result.skippedApps = sceneAppSkippedPkgs.size();
+                            sceneAppResult = result;
+                            pullBundleRestoreActive = false;
+                            // Stable staging stays for next session's
+                            // file-level diff / resume; do not delete.
+                            pullStageDir = null;
+                            sceneStageLabel = SceneTest.Stage.VERIFY_DONE.label;
+                            finishScene(result.allOk, baseMsg, false);
+                            return;
+                        }
                         String msg = baseMsg + "\n" + result.text();
                         if (result.allOk && !result.keepStaging) {
                             SelfTest.cleanup(stage);
@@ -7224,6 +7283,11 @@ public class MainActivity extends Activity {
         final boolean allFiles = Storage.hasAllFilesAccess(this);
         boolean anythingKept = false;
         for (AppBundle.BundleInfo bundle : bundles) {
+            if (sceneActive && (!pullBundlePkgs.contains(bundle.meta.pkg)
+                    || sceneAppSkippedPkgs.contains(bundle.meta.pkg))) {
+                result.skippedApps++;
+                continue;
+            }
             String label = bundle.meta.label == null || bundle.meta.label.isEmpty()
                     ? bundle.meta.pkg : bundle.meta.label;
             try {
@@ -7238,10 +7302,13 @@ public class MainActivity extends Activity {
                     // the bundle, continue with the next app.
                     result.allOk = false;
                     anythingKept = true;
+                    result.installFail++;
+                    result.restoreFail++;
                     result.lines.add(label + "（" + bundle.meta.pkg + "）：安装失败 - "
                             + error + "；数据目录未放置，数据包保留");
                     continue;
                 }
+                result.installOk++;
                 result.lines.add(label + "（" + bundle.meta.pkg + "）：安装成功"
                         + (apks.size() > 1
                                 ? "（含 " + (apks.size() - 1) + " 个 split）" : ""));
@@ -7252,9 +7319,13 @@ public class MainActivity extends Activity {
                     if (PrivilegeMode.isInternalBundleDir(dir)) hasInternal = true;
                     else hasExternal = true;
                 }
+                boolean placedAny = false;
+                boolean notPlacedAny = false;
                 if (allFiles && hasExternal) {
                     AppBundle.PlacementResult placed =
                             AppBundle.placeExternalDirsNormal(bundle, progress);
+                    placedAny = !placed.placed.isEmpty();
+                    notPlacedAny = !placed.notPlaced.isEmpty() || hasInternal;
                     result.lines.addAll(placed.lines);
                     result.lines.add("  已放置：" + (placed.placed.isEmpty()
                             ? "（无外部数据目录）" : joinLines(placed.placed)));
@@ -7279,15 +7350,25 @@ public class MainActivity extends Activity {
                                 + "（普通权限放不了内部数据，需 Root 或 "
                                 + "Shizuku uid0），数据包保留");
                     }
+                    notPlacedAny = hasExternal || hasInternal;
                 }
+                if (!notPlacedAny) result.restoreOk++;
+                else if (placedAny) result.restorePartial++;
+                else result.restoreFail++;
             } catch (Exception e) {
                 result.allOk = false;
                 anythingKept = true;
+                result.installFail++;
+                result.restoreFail++;
                 result.lines.add(label + "（" + bundle.meta.pkg + "）：安装失败 - "
                         + e.getMessage() + "；数据目录未放置，数据包保留");
             }
         }
-        if (anythingKept) {
+        if (anythingKept && sceneActive) {
+            result.keepStaging = true;
+            result.lines.add("  未放置的数据包保留在 Scene 暂存目录："
+                    + stage.getAbsolutePath());
+        } else if (anythingKept) {
             // Keep the bundle tree where the user can find it.
             try {
                 File destRoot = resolveReceiveDir(perTransferDir);
@@ -7512,6 +7593,59 @@ public class MainActivity extends Activity {
         showConfirm();
     }
 
+    /** Local versionCode for pkg, or -1 when not installed. */
+    private long installedVersionCode(String pkg) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            return Build.VERSION.SDK_INT >= 28
+                    ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private boolean bundleHasDataDirs(String pkg, List<String> rels,
+                                      TransferEngine.Pull p) {
+        List<String> all = new ArrayList<>(rels);
+        for (String d : p.dirs) all.add(Fmt.unescape(d));
+        java.util.Set<String> dirs =
+                AppBundle.bundleDirsFromRels(all).get(pkg);
+        return dirs != null && !dirs.isEmpty();
+    }
+
+    /**
+     * Scene app diff at accept time: same-version apps the decision
+     * skips are excluded wholesale (no bytes move); the rest transfer
+     * at file-level diff granularity in the stable staging dir.
+     */
+    private void armSceneAppSkip(TransferEngine.Pull p) {
+        sceneAppResult = null;
+        sceneAppSkippedPkgs.clear();
+        sceneAppCount = pullBundlePkgs.size();
+        java.util.Map<String, TransferEngine.SceneApp> announced =
+                new java.util.HashMap<>();
+        for (TransferEngine.SceneApp a : p.sceneApps) announced.put(a.pkg, a);
+        List<String> rels = new ArrayList<>();
+        for (TransferEngine.Item it : p.items) rels.add(Fmt.unescape(it.rel));
+        List<String> prefixes = new ArrayList<>();
+        for (String pkg : pullBundlePkgs) {
+            TransferEngine.SceneApp a = announced.get(pkg);
+            long localVc = installedVersionCode(pkg);
+            boolean hasData = a != null ? a.hasDataDirs()
+                    : bundleHasDataDirs(pkg, rels, p);
+            SceneTest.AppDiff diff = SceneTest.decideApp(localVc >= 0,
+                    Math.max(0, localVc), a == null ? 0 : a.versionCode,
+                    hasData, sceneSkipSameVersion.get());
+            if (SceneTest.appSkipsTransfer(diff)) {
+                sceneAppSkippedPkgs.add(pkg);
+                prefixes.add(AppBundle.BUNDLE_ROOT + "/" + pkg + "/");
+                AppLog.i("scene", "整包跳过应用 " + pkg + " · "
+                        + SceneTest.appDiffLabel(diff));
+            }
+        }
+        p.setSceneSkipPrefixes(prefixes);
+    }
+
     private void showConfirm() {
         screen = "confirm";
         clear();
@@ -7557,7 +7691,7 @@ public class MainActivity extends Activity {
         List<String> rels = new ArrayList<>();
         for (TransferEngine.Item it : p.items) rels.add(Fmt.unescape(it.rel));
         pullBundlePkgs = AppBundle.bundlePackagesFromRels(rels);
-        final boolean isBundle = !pullBundlePkgs.isEmpty() && !sceneActive;
+        final boolean isBundle = !pullBundlePkgs.isEmpty();
         if (isBundle) {
             // Which data directories the bundles actually carry (empty-dir
             // entries included), so placement limits can be flagged here,
@@ -7579,11 +7713,57 @@ public class MainActivity extends Activity {
 
             v.addView(Ui.spacer(this, 16));
             LinearLayout bundle = Ui.card(this);
-            bundle.addView(Ui.text(this, "应用全数据传输", 16, Theme.AMBER, Theme.display()));
+            bundle.addView(Ui.text(this, sceneActive
+                            ? "Scene 一键传输应用" : "应用全数据传输",
+                    16, Theme.AMBER, Theme.display()));
             bundle.addView(Ui.spacer(this, 8));
-            for (String pkg : pullBundlePkgs) {
-                bundle.addView(Ui.mono(this, pkg, 12, Theme.TEXT_DIM));
-                bundle.addView(Ui.spacer(this, 2));
+            if (sceneActive) {
+                // Manifest-stage per-app diff: transfer or skip, and why.
+                java.util.Map<String, TransferEngine.SceneApp> announced =
+                        new java.util.HashMap<>();
+                for (TransferEngine.SceneApp a : p.sceneApps) {
+                    announced.put(a.pkg, a);
+                }
+                for (String pkg : pullBundlePkgs) {
+                    TransferEngine.SceneApp a = announced.get(pkg);
+                    long localVc = installedVersionCode(pkg);
+                    boolean hasData = a != null ? a.hasDataDirs()
+                            : bundleHasDataDirs(pkg, rels, p);
+                    SceneTest.AppDiff diff = SceneTest.decideApp(
+                            localVc >= 0, Math.max(0, localVc),
+                            a == null ? 0 : a.versionCode, hasData,
+                            sceneSkipSameVersion.get());
+                    String name = a != null && !a.label.isEmpty()
+                            ? a.label + "（" + pkg + "）" : pkg;
+                    String ver = a == null ? "对方版本未知"
+                            : "对方 v" + a.versionName + "（" + a.versionCode + "）"
+                                    + (localVc >= 0
+                                            ? " · 本机 versionCode " + localVc
+                                            : " · 本机未安装");
+                    bundle.addView(Ui.text(this, name, 13, Theme.TEXT,
+                            Theme.body()));
+                    bundle.addView(Ui.mono(this, ver, 11, Theme.TEXT_MUTE));
+                    bundle.addView(Ui.text(this, SceneTest.appDiffLabel(diff),
+                            12, SceneTest.appSkipsTransfer(diff)
+                                    ? Theme.GREEN : Theme.TEXT_DIM,
+                            Theme.body()));
+                    bundle.addView(Ui.spacer(this, 6));
+                }
+                bundle.addView(compactToggle(
+                        "同版本已安装的应用整包跳过（不传数据差异）",
+                        sceneSkipSameVersion, this::showConfirm));
+                bundle.addView(Ui.spacer(this, 6));
+                bundle.addView(Ui.text(this,
+                        "默认关：同版本应用仍按文件级差异传输（相同文件哈希跳过，"
+                                + "只传变化文件），保证数据一致；开启后同版本应用"
+                                + "整包跳过，速度最快但数据差异不搬。",
+                        11, Theme.TEXT_MUTE, Theme.body()));
+                bundle.addView(Ui.spacer(this, 8));
+            } else {
+                for (String pkg : pullBundlePkgs) {
+                    bundle.addView(Ui.mono(this, pkg, 12, Theme.TEXT_DIM));
+                    bundle.addView(Ui.spacer(this, 2));
+                }
             }
             bundle.addView(Ui.spacer(this, 6));
             int recvLevel = levelFor(recvMode);
@@ -7770,15 +7950,20 @@ public class MainActivity extends Activity {
                     && (recvMode != PrivilegeMode.ROOT || RootShell.isGranted())) {
                 // Bundle restore: land in app staging, install + restore after.
                 // Takes precedence over the preset Root-receive directory.
+                // Scene uses a stable staging dir so file-level diff skip
+                // and .part resume hit across sessions.
                 File ext = getExternalFilesDir(null);
-                pullStageDir = new File(
-                        new File(ext == null ? getFilesDir() : ext, "root-recv"),
+                File stageBase = new File(ext == null ? getFilesDir() : ext,
+                        sceneActive ? "scene-app-stage" : "root-recv");
+                pullStageDir = sceneActive ? stageBase : new File(stageBase,
                         System.currentTimeMillis() + "-" + System.nanoTime());
                 pullStageDir.mkdirs();
                 p.saveDir = pullStageDir;
                 pullRootTarget = null;
                 pullBundleRestoreActive = true;
+                if (sceneActive) armSceneAppSkip(p);
             } else if (isBundle) {
+                if (sceneActive) armSceneAppSkip(p);
                 // Save-only: normal destination, no Root-receive install either.
                 pullBundleRestoreActive = false;
                 if (pullRootTarget != null) {
@@ -8217,6 +8402,14 @@ public class MainActivity extends Activity {
     private String sceneStageLabel = "";
     private String sceneReportText;
     private boolean pickerReturnScene;
+    /** Scene app transfer: skip same-version apps wholesale (opt-in). */
+    private final java.util.concurrent.atomic.AtomicBoolean sceneSkipSameVersion =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** Outcome of the scene app install/restore, folded into the report. */
+    private AppBundle.RestoreResult sceneAppResult;
+    private int sceneAppCount;
+    private final java.util.Set<String> sceneAppSkippedPkgs =
+            new java.util.LinkedHashSet<>();
     private EditText scenePassBox;
     private EditText sceneSsidBox;
 
@@ -8382,6 +8575,40 @@ public class MainActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sendCard.addView(pickRow);
         sendCard.addView(Ui.spacer(this, 10));
+        // One-tap app transfer, Scene style: same picker, same bundle,
+        // but carried by the Scene session below.
+        java.util.Set<String> pickedApps = new java.util.LinkedHashSet<>();
+        long pickedAppBytes = 0;
+        for (Source src : picked) {
+            String pkg = AppBundle.bundlePackageOfRel(src.relPath());
+            if (pkg != null) pickedApps.add(pkg);
+            if (src.relPath().startsWith(AppBundle.BUNDLE_ROOT + "/")) {
+                pickedAppBytes += src.size();
+            }
+        }
+        int sendLevel = levelFor(sendMode);
+        String sceneAppLabel = sendLevel >= 2 ? "一键传输应用（全数据）"
+                : sendLevel == 1 ? "一键传输应用（安装包+外部数据）"
+                : "一键传输应用（安装包）";
+        TextView pickApp = Ui.button(this, pickedApps.isEmpty()
+                        ? sceneAppLabel
+                        : sceneAppLabel + " · 已选 " + pickedApps.size()
+                                + " 个应用 · 预估 " + Fmt.bytes(pickedAppBytes),
+                Theme.ACCENT, 0xFFFFFFFF);
+        pickApp.setOnClickListener(x -> {
+            pickerReturnScene = true;
+            showAppPicker();
+        });
+        Ui.press(pickApp);
+        sendCard.addView(pickApp);
+        sendCard.addView(Ui.spacer(this, 8));
+        sendCard.addView(Ui.text(this,
+                "当前发送档位（" + sendMode.label + "）能搬："
+                        + PrivilegeMode.appTransferScope(sendLevel)
+                        + "。缓存默认不含，添加前停止应用默认开（选择器内可改）；"
+                        + "接收端同版本应用只传差异文件，装好立刻还原数据。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        sendCard.addView(Ui.spacer(this, 10));
         TextView goSend = Ui.button(this, "开始 Scene 发送（开 Direct 热点）",
                 Theme.ACCENT, 0xFFFFFFFF);
         goSend.setOnClickListener(x -> startSceneSend());
@@ -8399,7 +8626,13 @@ public class MainActivity extends Activity {
         recvCard.addView(Ui.text(this,
                 "填与发送端相同的暗号即可：热点名/密码自动派生，加入后自动发现并连接"
                         + "（发送端仍需批准你的设备）。文件落盘 Downloads/ShareBridge，"
-                        + "同名同大小同哈希自动跳过，中断后重连只补缺失 chunk。",
+                        + "同名同大小同哈希自动跳过，中断后重连只补缺失 chunk。"
+                        + "对方发应用时在这里一键完成：校验差异、传输、逐个安装、"
+                        + "装好立刻还原数据目录与软链，当前接收档位（"
+                        + recvMode.label + "）能还原："
+                        + PrivilegeMode.appTransferScope(levelFor(recvMode))
+                        + (recvMode == PrivilegeMode.NORMAL
+                                ? "；普通档安装需在系统安装器逐个确认。" : "。"),
                 12, Theme.TEXT_DIM, Theme.body()));
         recvCard.addView(Ui.spacer(this, 12));
         recvCard.addView(Ui.label(this, "热点名（留空按暗号派生；发送端回退系统热点时按其屏幕填）"));
@@ -8489,6 +8722,9 @@ public class MainActivity extends Activity {
     }
 
     private void startSceneSendNow(final String pass) {
+        sceneAppResult = null;
+        sceneAppCount = 0;
+        sceneAppSkippedPkgs.clear();
         sceneActive = true;
         sceneSending = true;
         sceneFinished = false;
@@ -8889,6 +9125,24 @@ public class MainActivity extends Activity {
             if (pull.sceneNote() != null && !pull.sceneNote().isEmpty()) {
                 degraded = degraded.isEmpty() ? pull.sceneNote()
                         : degraded + "；" + pull.sceneNote();
+            }
+        }
+        if (sending && share != null) {
+            r.appCount = share.sceneApps().size();
+        } else if (!sending) {
+            r.appCount = sceneAppCount;
+            if (sceneAppResult != null) {
+                r.appInstallOk = sceneAppResult.installOk;
+                r.appInstallFail = sceneAppResult.installFail;
+                r.appRestoreOk = sceneAppResult.restoreOk;
+                r.appRestorePartial = sceneAppResult.restorePartial;
+                r.appRestoreFail = sceneAppResult.restoreFail;
+                r.appSkipped = sceneAppResult.skippedApps;
+                r.appLines = sceneAppResult.text();
+            } else if (sceneAppCount > 0) {
+                r.appSkipped = sceneAppSkippedPkgs.size();
+                r.appLines = "应用数据包已保存，未自动安装还原"
+                        + "（确认页开关关闭或权限未就绪）";
             }
         }
         r.degradedNote = degraded;

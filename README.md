@@ -130,6 +130,25 @@ remote file access work exactly as usual.
 | Destination | `Downloads/ShareBridge` |
 | Keep-alive | Foreground service + WakeLock + Wi-Fi low-latency lock; leaving the screen keeps transferring |
 
+One-tap app transfer lives in the section too: the same app picker
+(icon/name/package/version, search, user/system toggle, multi-select,
+cache off and force-stop on by default) fills the pending list with
+app bundles (base + split APKs, obb, external/internal data, user-de
+and media when present, gated by the send tier), and the Scene session
+carries them. The sender announces each bundle in the manifest
+(`APP` line: package, versionCode, label, data dirs), so the receiver
+shows a per-app diff decision before accepting: not installed ->
+install + restore; older -> update; same version with data ->
+file-level diff only (identical files hash-skipped in a stable
+staging dir, `.part` resume applies); same version without data ->
+skipped wholesale; an opt-in toggle skips same-version apps entirely.
+After transfer the receiver installs each app and immediately restores
+its data directories and symlinks (backup first, restorecon on the
+root tier; normal tier confirms in the system installer and places
+external dirs with all-files access), all inside the section state
+machine （校验差异 / 传输 / 安装 / 还原 / 完成）, and the report gains
+app counts (installed / failed / restored / partial / skipped).
+
 Sending reuses the normal pending-send list; receiving joins the hotspot
 derived from the passphrase (SSID/password are deterministic, so both
 ends only need the 暗号）. Stages use Scene's copy (`starting_ap`
