@@ -50,6 +50,23 @@ Root path or command.
   WifiNetworkSpecifier, binds the process, auto-connects on beacon.
   Multi-interface beacon broadcast covers the hotspot subnet.
 
+## Scene 测试 (experimental benchmark section)
+
+- Mirrors Scene FastShare defaults for real-device A/B tests: Direct
+  hotspot, 5GHz, bandwidth Auto/20/40/80/160 (hidden SoftApConfiguration
+  attempt, then `cmd wifi -b 5 -f` DFS channel requests, honest fallback
+  when width cannot be forced), WPA2, 4-10 char passphrase with derived
+  hotspot password, 8 receiver workers on long connections, no
+  compression, size + SHA-256 (streaming digest), diff-only skip,
+  `.part` bitmap resume, `Downloads/ShareBridge`, foreground service +
+  WakeLock + Wi-Fi low-latency lock, Scene stage copy, and a copyable
+  result report (average/peak speed, 10%/50%/90% cumulative averages,
+  actual link facts when readable, skipped/resumed bytes).
+- Follow-ups if it proves out: promote the winning defaults (Direct +
+  5GHz, foreground keep-alive, connection reuse, diff/resume) into the
+  normal send/receive paths; root-daemon data plane remains the large
+  architectural step, deliberately last.
+
 ## Next, roughly in priority order
 
 ### P0 — transfer core
@@ -57,9 +74,12 @@ Root path or command.
 - **Resume + task queue**: chunk scheduling + bitmap sidecar, recover
   across restarts; multiple tasks queue up with pause / resume / cancel /
   retry, and failed files re-send individually. Also improves load
-  balancing between range workers.
+  balancing between range workers. (Scene 测试 section already has
+  `.part` bitmap resume; normal mode + queue still pending.)
 - **Foreground service + notification**: transfers survive backgrounding,
-  with progress and a cancel action.
+  with progress and a cancel action. (Scene 测试 section already runs
+  under a foreground service with WakeLock + Wi-Fi low-latency lock;
+  normal mode still pending.)
 - **Conflict policy + space pre-check**: skip / overwrite / keep-both for
   existing files, and verify free space before receiving.
 - **Crash recovery**: interrupted transfers resume or clean up `.part`

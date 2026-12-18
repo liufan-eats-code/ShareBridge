@@ -390,6 +390,9 @@ public class MainActivity extends Activity {
         directPassword = prefs.getString("direct_custom_pass", "");
         if (directPassword == null) directPassword = "";
         selfTestEnabled = prefs.getBoolean("selftest_on", false);
+        sceneBandwidth = readInt("scene_bandwidth", 0);
+        scenePassphrase = prefs.getString("scene_passphrase", "");
+        if (scenePassphrase == null) scenePassphrase = "";
         allowRemote = prefs.getBoolean("allow_remote", true);
         selfTestMb = readLong("selftest_mb", 8L);
         // Old builds wrote multi-GB self-test payloads into internal cache,
@@ -474,6 +477,7 @@ public class MainActivity extends Activity {
             t.setDaemon(true);
             t.start();
         }
+        SceneTransferService.stop(this);
         unregisterShizukuListeners();
         closePrivShells();
     }
@@ -700,6 +704,7 @@ public class MainActivity extends Activity {
         leaveDirectReceiver();
         closeSendShell();
         startDiscovery();
+        sceneActive = false;
         AppLog.i("remote", "远程会话已结束");
     }
 
@@ -1540,6 +1545,8 @@ public class MainActivity extends Activity {
         directRecvStatus = null;
         directSsidBox = null;
         directPassBox = null;
+        scenePassBox = null;
+        sceneSsidBox = null;
         appListView = null;
         appBarText = null;
         mediaListView = null;
@@ -1819,6 +1826,28 @@ public class MainActivity extends Activity {
         tiles.addView(tile("02 / RECEIVE", "接收", "自动发现附近的分享，或输入配对码",
                 Theme.GREEN, Theme.PASTEL_SAGE, () -> showReceive()));
         v.addView(tiles);
+
+        v.addView(Ui.spacer(this, 14));
+        LinearLayout sceneEntry = Ui.card(this);
+        LinearLayout sceneHead = Ui.row(this);
+        sceneHead.addView(Ui.mono(this, "03 / SCENE TEST", 10, Theme.TEXT_DIM));
+        sceneHead.addView(new View(this),
+                new LinearLayout.LayoutParams(0, 1, 1f));
+        sceneHead.addView(Ui.chip(this, "实验/对标", Theme.ACCENT));
+        sceneEntry.addView(sceneHead);
+        sceneEntry.addView(Ui.spacer(this, 8));
+        sceneEntry.addView(Ui.text(this, "Scene 测试", 18, Theme.TEXT,
+                Theme.display()));
+        sceneEntry.addView(Ui.spacer(this, 4));
+        sceneEntry.addView(Ui.text(this,
+                sceneActive
+                        ? "Scene 测试进行中 · " + sceneStageLabel + "，点此查看"
+                        : "完全对标 Scene FastShare：Direct · 5GHz · WPA2 · 8 workers，发送与接收都能测",
+                12, Theme.TEXT_DIM, Theme.body()));
+        sceneEntry.setClickable(true);
+        Ui.press(sceneEntry);
+        sceneEntry.setOnClickListener(x -> showSceneTest());
+        v.addView(sceneEntry);
 
         v.addView(Ui.spacer(this, 26));
 
@@ -6181,7 +6210,12 @@ public class MainActivity extends Activity {
                                 toast("已添加 " + r.sources.size() + " 个文件"
                                         + (r.emptyDirs.isEmpty() ? "" : "、" + r.emptyDirs.size() + " 个空目录")
                                         + (r.skipped > 0 ? "，跳过 " + r.skipped + " 项" : ""));
-                                showSend();
+                                if (pickerReturnScene) {
+                                    pickerReturnScene = false;
+                                    showSceneTest();
+                                } else {
+                                    showSend();
+                                }
                             }
                         });
                     } catch (final Exception e) {
@@ -6211,10 +6245,21 @@ public class MainActivity extends Activity {
             toast("无法读取所选文件");
         }
         if (picked.size() == before) toast("没有选中任何文件");
-        showSend();
+        if (pickerReturnScene) {
+            pickerReturnScene = false;
+            showSceneTest();
+        } else {
+            showSend();
+        }
     }
 
     private void startShare() {
+        if (sceneActive) {
+            toast("Scene 测试进行中，与普通会话互斥，请先结束 Scene 测试");
+            return;
+        }
+        sceneFinished = false;
+        sceneSending = false;
         // Re-read saved custom hotspot credentials so edits made on the
         // settings screen (or a previous process) always take effect,
         // for normal send, connect-only and AI start_share alike.
@@ -6397,6 +6442,18 @@ public class MainActivity extends Activity {
                 if ("remote-ended".equals(phase)) {
                     toast("对方已断开，远程会话结束");
                     if ("remote".equals(screen)) showHome();
+                    return;
+                }
+                if (sceneActive && sceneSending) {
+                    sceneStageLabel = SceneTest.stageForPhase(phase).label;
+                    if (phaseText != null) {
+                        phaseText.setText(detail == null || detail.isEmpty()
+                                ? sceneStageLabel : detail);
+                    }
+                    if (("verifying".equals(phase)
+                            || "transferring".equals(phase)) && dial == null) {
+                        showTransfer(false);
+                    }
                     return;
                 }
                 if (phaseText != null) phaseText.setText(detail);
@@ -6786,7 +6843,8 @@ public class MainActivity extends Activity {
                 ui.postDelayed(new Runnable() {
                     @Override public void run() {
                         if (directBound && pull == null
-                                && "receive".equals(screen)) {
+                                && ("receive".equals(screen)
+                                        || (sceneActive && !sceneSending))) {
                             setDirectRecvStatus(
                                     "已连通但未发现发送端广播。可在下方手动配对填发送端 IP"
                                             + (directGateway == null ? ""
@@ -6900,6 +6958,12 @@ public class MainActivity extends Activity {
     }
 
     private void connect(String host, int port, String code, String senderName) {
+        if (sceneActive) {
+            toast("Scene 测试进行中，与普通会话互斥，请先结束 Scene 测试");
+            return;
+        }
+        sceneFinished = false;
+        sceneSending = false;
         if (remoteSessionAlive()) endRemoteSession();
         perTransferDir = null;
         pullRootTarget = null;
@@ -6987,6 +7051,12 @@ public class MainActivity extends Activity {
                     return;
                 }
                 qrHostsLeft.clear();
+                if (!sceneSending && (sceneActive || sceneFinished)
+                        && pull != null && pull.sceneMode()) {
+                    if (ok) exportReceived();
+                    finishScene(ok, msg, false);
+                    return;
+                }
                 lastResult = msg;
                 if (!remoteSessionAlive()) leaveDirectReceiver();
                 if (ok && pullBundleRestoreActive && pullStageDir != null) {
@@ -7398,7 +7468,10 @@ public class MainActivity extends Activity {
     private void showPullConnecting(String host, String code, String senderName) {
         clear();
         LinearLayout v = Ui.column(this);
-        v.addView(header("接收 · 连接中", () -> { if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive(); }));
+        v.addView(header(sceneActive ? "Scene 接收 · 连接中" : "接收 · 连接中", () -> {
+            if (sceneActive) { cancelScene(); return; }
+            if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive();
+        }));
         v.addView(Ui.spacer(this, 40));
 
         LinearLayout card = Ui.card(this);
@@ -7417,7 +7490,10 @@ public class MainActivity extends Activity {
 
         v.addView(Ui.spacer(this, 26));
         TextView cancel = Ui.ghost(this, "取消");
-        cancel.setOnClickListener(x -> { if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive(); });
+        cancel.setOnClickListener(x -> {
+            if (sceneActive) { cancelScene(); return; }
+            if (pull != null) pull.cancel(); leaveDirectReceiver(); showReceive();
+        });
         v.addView(cancel);
 
         swap(v);
@@ -7442,7 +7518,10 @@ public class MainActivity extends Activity {
         final TransferEngine.Pull p = pull;
         if (p == null) { showReceive(); return; }
         LinearLayout v = Ui.column(this);
-        v.addView(header("接收 · 确认", () -> { p.reject(); leaveDirectReceiver(); showReceive(); }));
+        v.addView(header(sceneActive ? "Scene 接收 · 确认" : "接收 · 确认", () -> {
+            if (sceneActive) { p.reject(); cancelScene(); return; }
+            p.reject(); leaveDirectReceiver(); showReceive();
+        }));
         v.addView(Ui.spacer(this, 26));
         v.addView(Ui.eyebrow(this, "RECEIVE — CONFIRM"));
         v.addView(Ui.spacer(this, 10));
@@ -7478,7 +7557,7 @@ public class MainActivity extends Activity {
         List<String> rels = new ArrayList<>();
         for (TransferEngine.Item it : p.items) rels.add(Fmt.unescape(it.rel));
         pullBundlePkgs = AppBundle.bundlePackagesFromRels(rels);
-        final boolean isBundle = !pullBundlePkgs.isEmpty();
+        final boolean isBundle = !pullBundlePkgs.isEmpty() && !sceneActive;
         if (isBundle) {
             // Which data directories the bundles actually carry (empty-dir
             // entries included), so placement limits can be flagged here,
@@ -7667,7 +7746,7 @@ public class MainActivity extends Activity {
         }
         where.addView(Ui.spacer(this, 10));
         TextView change = Ui.ghost(this, perTransferDir == null ? "本次更改保存位置" : "已选本次目录 · 点击更改");
-        if (rootRecv) change.setVisibility(View.GONE);
+        if (rootRecv || sceneActive) change.setVisibility(View.GONE);
         change.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View x) {
                 pickFolder(REQ_SAVE_ONCE);
@@ -7715,7 +7794,10 @@ public class MainActivity extends Activity {
         v.addView(ok);
         v.addView(Ui.spacer(this, 10));
         TextView no = Ui.ghost(this, "拒绝");
-        no.setOnClickListener(x -> { p.reject(); leaveDirectReceiver(); showReceive(); });
+        no.setOnClickListener(x -> {
+            if (sceneActive) { p.reject(); cancelScene(); return; }
+            p.reject(); leaveDirectReceiver(); showReceive();
+        });
         v.addView(no);
 
         swap(v);
@@ -7726,7 +7808,10 @@ public class MainActivity extends Activity {
     private void showTransfer(boolean receiving) {
         clear();
         LinearLayout v = Ui.column(this);
-        v.addView(header(receiving ? "接收中" : "发送中", () -> {
+        v.addView(header(sceneActive
+                ? (receiving ? "Scene 接收中" : "Scene 发送中")
+                : (receiving ? "接收中" : "发送中"), () -> {
+            if (sceneActive) { cancelScene(); return; }
             if (receiving && pull != null) pull.cancel();
             if (!receiving && share != null) { share.cancel(); closeSendShell(); }
             stopDirectSenderAsync();
@@ -7841,8 +7926,11 @@ public class MainActivity extends Activity {
         Ui.press(remoteBtn);
         v.addView(remoteBtn);
         v.addView(Ui.spacer(this, 10));
-        TextView cancel = Ui.ghost(this, receiving ? "取消接收" : "取消发送");
+        TextView cancel = Ui.ghost(this, sceneActive
+                ? "取消 Scene 测试（保留 .part 可续传）"
+                : receiving ? "取消接收" : "取消发送");
         cancel.setOnClickListener(x -> {
+            if (sceneActive) { cancelScene(); return; }
             if (receiving && pull != null) pull.cancel();
             if (!receiving && share != null) { share.cancel(); closeSendShell(); }
             stopDirectSenderAsync();
@@ -7897,16 +7985,33 @@ public class MainActivity extends Activity {
                             etaText.setText("剩余 —");
                         }
                     }
-                    if (phaseText != null && activeItems.size() > 1) {
+                    if (sceneActive) {
+                        long total = receiving
+                                ? (pull == null ? 0 : pull.total())
+                                : (share == null ? 0 : share.total());
+                        long done = st.bytes.get();
+                        int pct = total <= 0 ? -1
+                                : (int) Math.min(100, done * 100 / total);
+                        if (phaseText != null) {
+                            phaseText.setText(sceneStageLabel + " · "
+                                    + Fmt.speed(sp) + " · " + Fmt.pct(done, total));
+                        }
+                        SceneTransferService.update(MainActivity.this,
+                                receiving ? "Scene 测试 · 接收" : "Scene 测试 · 发送",
+                                sceneStageLabel + " · " + Fmt.speed(sp)
+                                        + " · " + Fmt.bytes(done) + " / "
+                                        + Fmt.bytes(total),
+                                pct);
+                    } else if (phaseText != null && activeItems.size() > 1) {
                         int done = 0;
                         for (TransferEngine.Item it : activeItems) if (it.verified) done++;
                         if (done > 0) phaseText.setText(done + " / " + activeItems.size() + " 个已完成");
                     }
                 }
-                ui.postDelayed(this, 220);
+                ui.postDelayed(this, sceneActive ? 1000 : 220);
             }
         };
-        ui.postDelayed(ticker, 220);
+        ui.postDelayed(ticker, sceneActive ? 1000 : 220);
     }
 
     private void stopTicker() {
@@ -7922,7 +8027,7 @@ public class MainActivity extends Activity {
             segBar.setProgress(p);
             segBar.setComplete(done >= total && total > 0);
         }
-        if (phaseText != null && conns > 0) {
+        if (phaseText != null && conns > 0 && !sceneActive) {
             phaseText.setText(conns + " 条连接并行传输");
         }
     }
@@ -8098,6 +8203,777 @@ public class MainActivity extends Activity {
     }
 
 
+    // ---------------------------------------------------------- Scene test
+    //
+    // 独立板块，完全对标 Scene FastShare 供实测（参数见 SceneTest）。
+    // 不影响普通发送/接收默认行为；与普通会话互斥；共用协议 v2 配对
+    // 批准与远程互读。发送复用待发送列表，接收落盘 Downloads/ShareBridge。
+
+    private boolean sceneActive;
+    private boolean sceneSending;
+    private boolean sceneFinished;
+    private int sceneBandwidth;
+    private String scenePassphrase = "";
+    private String sceneStageLabel = "";
+    private String sceneReportText;
+    private boolean pickerReturnScene;
+    private EditText scenePassBox;
+    private EditText sceneSsidBox;
+
+    private boolean sceneMutexBlocked() {
+        if (remoteSessionAlive()) {
+            toast("已有保持中的远程会话，请先结束会话再开始 Scene 测试");
+            return true;
+        }
+        if (share != null || pull != null) {
+            toast("已有传输会话进行中，Scene 测试与普通会话互斥");
+            return true;
+        }
+        return false;
+    }
+
+    private void showSceneTest() {
+        screen = "scene";
+        clear();
+        scenePassBox = null;
+        sceneSsidBox = null;
+        LinearLayout v = Ui.column(this);
+        v.addView(header("Scene 测试 · 实验/对标", this::showHome));
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.eyebrow(this, "03 — SCENE TEST"));
+        v.addView(Ui.spacer(this, 10));
+        v.addView(Ui.text(this, "Scene 测试", 28, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(Ui.text(this,
+                "实验板块：参数完全对标 Scene FastShare（Direct 热点、5GHz、WPA2、"
+                        + "8 workers 拉取、只传差异、可续传），供两台设备实测对比。"
+                        + "不改变普通发送/接收的默认行为；与普通会话互斥。",
+                13, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(Ui.text(this,
+                "提示：发送端需要关闭 Wi-Fi 和蓝牙，热点才能达到全速；两台靠近。",
+                12, Theme.AMBER, Theme.body()));
+
+        if (sceneActive) {
+            v.addView(Ui.spacer(this, 16));
+            LinearLayout running = Ui.card(this);
+            running.addView(Ui.label(this, "Scene 测试进行中"));
+            running.addView(Ui.spacer(this, 8));
+            running.addView(Ui.text(this,
+                    (sceneSending ? "发送" : "接收") + " · " + sceneStageLabel
+                            + "。离开界面也会继续传（前台服务保活）。",
+                    12, Theme.TEXT_DIM, Theme.body()));
+            running.addView(Ui.spacer(this, 12));
+            TextView open = Ui.button(this, "打开传输页", Theme.ACCENT, 0xFFFFFFFF);
+            open.setOnClickListener(x -> {
+                if (sceneSending && share != null) showTransfer(false);
+                else if (!sceneSending && pull != null) showTransfer(true);
+                else toast("会话正在建立…");
+            });
+            Ui.press(open);
+            running.addView(open);
+            running.addView(Ui.spacer(this, 10));
+            TextView cancel = Ui.ghost(this, "取消 Scene 测试");
+            cancel.setOnClickListener(x -> cancelScene());
+            running.addView(cancel);
+            v.addView(running);
+        }
+
+        // 对标参数表：逐项明示 Scene 值。
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout params = Ui.card(this);
+        params.addView(Ui.label(this, "对标参数（默认值即 Scene 值）"));
+        params.addView(Ui.spacer(this, 10));
+        for (String[] row : SceneTest.parameterRows()) {
+            params.addView(specRow(row[0], row[1]));
+        }
+        v.addView(params);
+
+        // 暗号 + 带宽：两方向共用。
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout cfg = Ui.card(this);
+        cfg.addView(Ui.text(this, "暗号与带宽", 15, Theme.TEXT, Theme.display()));
+        cfg.addView(Ui.spacer(this, 10));
+        cfg.addView(Ui.label(this, "暗号（4–10 字，两端相同）"));
+        cfg.addView(Ui.spacer(this, 8));
+        scenePassBox = directInput("如 ab12（两端填一样）", scenePassphrase, false);
+        cfg.addView(scenePassBox);
+        final TextView derived = Ui.text(this, "", 11, Theme.TEXT_MUTE, Theme.body());
+        cfg.addView(Ui.spacer(this, 6));
+        cfg.addView(derived);
+        final Runnable refreshDerived = new Runnable() {
+            @Override public void run() {
+                String pass = scenePassBox == null ? ""
+                        : scenePassBox.getText().toString().trim();
+                scenePassphrase = pass;
+                prefs.edit().putString("scene_passphrase", pass).apply();
+                String err = SceneTest.passphraseError(pass);
+                if (err != null) {
+                    derived.setText(err);
+                    derived.setTextColor(Theme.AMBER);
+                } else {
+                    derived.setTextColor(Theme.TEXT_MUTE);
+                    derived.setText("热点名 " + SceneTest.ssidFor(pass)
+                            + " · 热点密码 " + SceneTest.hotspotPassword(pass)
+                            + (SceneTest.passwordWasDerived(pass)
+                                    ? "（暗号不足 8 位，已派生补齐，两端自动一致）"
+                                    : "（暗号即热点密码）")
+                            + " · 配对码即暗号");
+                }
+            }
+        };
+        scenePassBox.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                refreshDerived.run();
+            }
+        });
+        refreshDerived.run();
+        cfg.addView(Ui.spacer(this, 14));
+        cfg.addView(Ui.label(this, "带宽（Scene：Auto 默认，解析回退 80MHz）"));
+        cfg.addView(Ui.spacer(this, 8));
+        ChoiceRow bwRow = new ChoiceRow(this, SceneTest.BANDWIDTH_LABELS,
+                SceneTest.bandwidthIndex(sceneBandwidth));
+        bwRow.setOnPick(new ChoiceRow.OnPick() {
+            @Override public void onPick(int index, String label) {
+                sceneBandwidth = SceneTest.bandwidthFromIndex(index);
+                prefs.edit().putInt("scene_bandwidth", sceneBandwidth).apply();
+            }
+        });
+        cfg.addView(bwRow);
+        cfg.addView(Ui.spacer(this, 8));
+        cfg.addView(Ui.text(this,
+                "带宽尽力真下发：特权档先试隐藏 SoftApConfiguration 指定信道/带宽，"
+                        + "再用 cmd wifi -b 5 -f 请求 DFS 信道；cmd wifi 无带宽参数，"
+                        + "失败或宽度不可控时明示回退系统决定，不假装已强制。"
+                        + "普通档 P2P 请求 5GHz，信道/带宽由系统决定。",
+                11, Theme.TEXT_MUTE, Theme.body()));
+        v.addView(cfg);
+
+        // 发送方向：复用待发送列表。
+        v.addView(Ui.spacer(this, 16));
+        v.addView(privilegeCard(true, this::showSceneTest));
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout sendCard = Ui.card(this);
+        sendCard.addView(Ui.text(this, "Scene 发送", 15, Theme.TEXT, Theme.display()));
+        sendCard.addView(Ui.spacer(this, 8));
+        long pickedTotal = 0;
+        for (Source src : picked) pickedTotal += src.size();
+        sendCard.addView(Ui.text(this,
+                picked.isEmpty()
+                        ? "待发送列表为空。在这里选文件，或去发送页选媒体/应用后再回来（共用同一待发送列表）。"
+                        : "待发送 " + picked.size() + " 个文件 · " + Fmt.bytes(pickedTotal)
+                                + (pickedDirs.isEmpty() ? ""
+                                        : " · " + pickedDirs.size() + " 个空目录"),
+                12, Theme.TEXT_DIM, Theme.body()));
+        sendCard.addView(Ui.spacer(this, 12));
+        LinearLayout pickRow = Ui.row(this);
+        TextView pickFile = Ui.button(this, "选择文件", Theme.SURFACE_HI, Theme.TEXT);
+        pickFile.setOnClickListener(x -> { pickerReturnScene = true; openPicker(); });
+        Ui.press(pickFile);
+        pickRow.addView(pickFile, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pickRow.addView(Ui.hspacer(this, 10));
+        TextView pickDir = Ui.button(this, "选择文件夹", Theme.SURFACE_HI, Theme.TEXT);
+        pickDir.setOnClickListener(x -> { pickerReturnScene = true; openFolderPicker(); });
+        Ui.press(pickDir);
+        pickRow.addView(pickDir, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sendCard.addView(pickRow);
+        sendCard.addView(Ui.spacer(this, 10));
+        TextView goSend = Ui.button(this, "开始 Scene 发送（开 Direct 热点）",
+                Theme.ACCENT, 0xFFFFFFFF);
+        goSend.setOnClickListener(x -> startSceneSend());
+        Ui.press(goSend);
+        sendCard.addView(goSend);
+        v.addView(sendCard);
+
+        // 接收方向：暗号派生热点，落盘 Downloads/ShareBridge。
+        v.addView(Ui.spacer(this, 16));
+        v.addView(privilegeCard(false, this::showSceneTest));
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout recvCard = Ui.card(this);
+        recvCard.addView(Ui.text(this, "Scene 接收", 15, Theme.TEXT, Theme.display()));
+        recvCard.addView(Ui.spacer(this, 8));
+        recvCard.addView(Ui.text(this,
+                "填与发送端相同的暗号即可：热点名/密码自动派生，加入后自动发现并连接"
+                        + "（发送端仍需批准你的设备）。文件落盘 Downloads/ShareBridge，"
+                        + "同名同大小同哈希自动跳过，中断后重连只补缺失 chunk。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        recvCard.addView(Ui.spacer(this, 12));
+        recvCard.addView(Ui.label(this, "热点名（留空按暗号派生；发送端回退系统热点时按其屏幕填）"));
+        recvCard.addView(Ui.spacer(this, 8));
+        sceneSsidBox = directInput("留空自动派生", "", false);
+        recvCard.addView(sceneSsidBox);
+        recvCard.addView(Ui.spacer(this, 12));
+        TextView goRecv = Ui.button(this, "开始 Scene 接收（加入热点）",
+                Theme.ACCENT, 0xFFFFFFFF);
+        goRecv.setOnClickListener(x -> startSceneReceive());
+        Ui.press(goRecv);
+        recvCard.addView(goRecv);
+        v.addView(recvCard);
+
+        if (sceneReportText != null) {
+            v.addView(Ui.spacer(this, 16));
+            LinearLayout last = Ui.card(this);
+            last.addView(Ui.label(this, "上次 Scene 测试报告"));
+            last.addView(Ui.spacer(this, 8));
+            TextView rep = Ui.mono(this, sceneReportText, 11, Theme.TEXT_DIM);
+            rep.setTextIsSelectable(true);
+            last.addView(rep);
+            last.addView(Ui.spacer(this, 10));
+            TextView copy = Ui.ghost(this, "复制测试报告");
+            copy.setOnClickListener(x -> copySceneReport());
+            last.addView(copy);
+            v.addView(last);
+        }
+
+        swap(v);
+    }
+
+    private void copySceneReport() {
+        if (sceneReportText == null) return;
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                    "ShareBridge Scene 测试报告", sceneReportText));
+            toast("测试报告已复制");
+        } catch (Exception e) {
+            toast("复制失败：" + e.getMessage());
+        }
+    }
+
+    private String scenePassphraseOrToast() {
+        String pass = scenePassBox != null
+                ? scenePassBox.getText().toString().trim() : scenePassphrase;
+        String err = SceneTest.passphraseError(pass);
+        if (err != null) {
+            toast(err);
+            return null;
+        }
+        scenePassphrase = pass;
+        prefs.edit().putString("scene_passphrase", pass).apply();
+        return pass;
+    }
+
+    private void requestSceneNotifPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(
+                        new String[]{"android.permission.POST_NOTIFICATIONS"}, 52);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void startSceneSend() {
+        if (sceneActive) { toast("Scene 测试进行中"); return; }
+        if (sceneMutexBlocked()) return;
+        final String pass = scenePassphraseOrToast();
+        if (pass == null) return;
+        if (picked.isEmpty() && pickedDirs.isEmpty()) {
+            toast("待发送列表为空，先选文件");
+            return;
+        }
+        if (Build.VERSION.SDK_INT < 26) {
+            toast("Scene 发送需要 Android 8.0 以上（Direct 热点）");
+            return;
+        }
+        requestSceneNotifPermission();
+        ensureDirectPermissions(new Runnable() {
+            @Override public void run() { startSceneSendNow(pass); }
+        });
+    }
+
+    private void startSceneSendNow(final String pass) {
+        sceneActive = true;
+        sceneSending = true;
+        sceneFinished = false;
+        sceneStageLabel = SceneTest.Stage.STARTING_AP.label;
+        screen = "scene";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("Scene 发送 · starting_ap", () -> cancelScene()));
+        v.addView(Ui.spacer(this, 40));
+        LinearLayout card = Ui.card(this);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.addView(Ui.label(this, "starting_ap"));
+        card.addView(Ui.spacer(this, 12));
+        phaseText = Ui.text(this, SceneTest.Stage.STARTING_AP.label
+                        + "\nDirect 热点 · 5GHz · WPA2 · 带宽 "
+                        + SceneTest.bandwidthLabel(sceneBandwidth)
+                        + "\n发送端关闭 Wi-Fi 和蓝牙才全速",
+                13, Theme.TEXT_DIM, Theme.body());
+        phaseText.setGravity(Gravity.CENTER);
+        card.addView(phaseText);
+        v.addView(card);
+        v.addView(Ui.spacer(this, 26));
+        TextView cancel = Ui.ghost(this, "取消");
+        cancel.setOnClickListener(x -> cancelScene());
+        v.addView(cancel);
+        swap(v);
+        SceneTransferService.start(this, "Scene 测试 · 发送",
+                SceneTest.Stage.STARTING_AP.label, -1);
+
+        final PrivilegeMode mode = sendMode;
+        final int bw = sceneBandwidth;
+        final String ssid = SceneTest.ssidFor(pass);
+        final String hotspotPass = SceneTest.hotspotPassword(pass);
+        directStartCancelled = false;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    PrivShell shell = null;
+                    if (mode != PrivilegeMode.NORMAL) {
+                        String err = privShellError(mode);
+                        if (err != null) throw new Exception(err);
+                        shell = shellFor(mode);
+                    }
+                    final DirectHotspot.Session session =
+                            DirectHotspot.startSenderScene(MainActivity.this,
+                                    shell, bw, ssid, hotspotPass);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (directStartCancelled || !sceneActive) {
+                                directSession = session;
+                                stopDirectSenderAsync();
+                                return;
+                            }
+                            directSession = session;
+                            residualSsid = null;
+                            beginSceneShare(pass);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (sceneActive) {
+                                finishScene(false,
+                                        "热点开启失败：" + e.getMessage(), true);
+                            }
+                        }
+                    });
+                }
+            }
+        }, "scene-direct-start").start();
+    }
+
+    private void beginSceneShare(String pass) {
+        TransferEngine.Share s;
+        try {
+            s = new TransferEngine.Share(new ArrayList<>(picked), deviceName,
+                    pass, TransferEngine.PORT, new ShareUi());
+            s.setDirs(new ArrayList<>(pickedDirs));
+            s.setSceneMode(true);
+            s.setRemoteProvider(remoteProvider(true));
+        } catch (Exception e) {
+            finishScene(false, "无法建立会话：" + e.getMessage(), true);
+            return;
+        }
+        share = s;
+        stopDiscovery();
+        shareThread = new Thread(s, "scene-share");
+        shareThread.setDaemon(true);
+        shareThread.setPriority(Thread.MAX_PRIORITY - 1);
+        shareThread.start();
+        sceneStageLabel = SceneTest.Stage.STANDBY.label;
+        showSceneWaiting(pass);
+    }
+
+    private void showSceneWaiting(String pass) {
+        screen = "scene";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("Scene 发送 · 等待连接", () -> cancelScene()));
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, SceneTest.Stage.STANDBY.label,
+                24, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(Ui.text(this,
+                "接收端打开 ShareBridge → Scene 测试 → 填相同暗号 → 开始 Scene 接收。"
+                        + "连接后需要你在这里批准对方设备。发送端关闭 Wi-Fi 和蓝牙才全速。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        if (directSession != null) {
+            v.addView(Ui.spacer(this, 16));
+            LinearLayout hs = Ui.darkCard(this);
+            hs.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextView hsLabel = Ui.label(this, "Direct 热点 · 5GHz · WPA2 · 带宽 "
+                    + SceneTest.bandwidthLabel(sceneBandwidth));
+            hsLabel.setTextColor(Theme.DARK_DIM);
+            hs.addView(hsLabel);
+            hs.addView(Ui.spacer(this, 10));
+            TextView ssidText = Ui.text(this, directSession.ssid,
+                    22, Theme.DARK_TEXT, Theme.mono());
+            ssidText.setGravity(Gravity.CENTER);
+            hs.addView(ssidText);
+            hs.addView(Ui.spacer(this, 6));
+            TextView passText = Ui.text(this, "热点密码  " + directSession.passphrase,
+                    18, Theme.NEON, Theme.mono());
+            passText.setGravity(Gravity.CENTER);
+            hs.addView(passText);
+            hs.addView(Ui.spacer(this, 8));
+            TextView codeText = Ui.mono(this, "暗号（配对码）  " + pass
+                            + (SceneTest.passwordWasDerived(pass)
+                                    ? " · 热点密码已派生补齐" : ""),
+                    12, Theme.DARK_DIM);
+            codeText.setGravity(Gravity.CENTER);
+            hs.addView(codeText);
+            hs.addView(Ui.spacer(this, 10));
+            TextView link = Ui.mono(this, directSession.linkLabel(),
+                    11, Theme.DARK_DIM);
+            link.setGravity(Gravity.CENTER);
+            hs.addView(link);
+            if (directSession.sceneNote != null
+                    && !directSession.sceneNote.isEmpty()) {
+                hs.addView(Ui.spacer(this, 8));
+                TextView note = Ui.text(this, directSession.sceneNote,
+                        11, Theme.DARK_DIM, Theme.body());
+                note.setGravity(Gravity.CENTER);
+                hs.addView(note);
+            }
+            String ip = directSession.ip != null
+                    ? directSession.ip : Fmt.localIpv4();
+            if (ip != null) {
+                hs.addView(Ui.spacer(this, 8));
+                TextView addr = Ui.mono(this, ip + " : " + TransferEngine.PORT,
+                        12, Theme.DARK_DIM);
+                addr.setGravity(Gravity.CENTER);
+                hs.addView(addr);
+            }
+            v.addView(hs);
+        }
+        v.addView(Ui.spacer(this, 20));
+        phaseText = Ui.text(this, "等待接收端加入热点并连接…",
+                13, Theme.TEXT_DIM, Theme.body());
+        phaseText.setGravity(Gravity.CENTER);
+        v.addView(phaseText);
+        v.addView(Ui.spacer(this, 26));
+        TextView cancel = Ui.ghost(this, "取消 Scene 发送");
+        cancel.setOnClickListener(x -> cancelScene());
+        v.addView(cancel);
+        swap(v);
+        SceneTransferService.update(this, "Scene 测试 · 发送",
+                SceneTest.Stage.STANDBY.label, -1);
+    }
+
+    private void startSceneReceive() {
+        if (sceneActive) { toast("Scene 测试进行中"); return; }
+        if (sceneMutexBlocked()) return;
+        final String pass = scenePassphraseOrToast();
+        if (pass == null) return;
+        if (Build.VERSION.SDK_INT < 29) {
+            toast("Android 10 以下请手动连热点后用普通接收");
+            return;
+        }
+        final String override = sceneSsidBox == null ? ""
+                : sceneSsidBox.getText().toString().trim();
+        requestSceneNotifPermission();
+        ensureDirectPermissions(new Runnable() {
+            @Override public void run() {
+                sceneActive = true;
+                sceneSending = false;
+                sceneFinished = false;
+                sceneStageLabel = SceneTest.Stage.STANDBY.label;
+                showSceneReceiveWaiting(pass);
+                SceneTransferService.start(MainActivity.this,
+                        "Scene 测试 · 接收", "正在加入发送端热点…", -1);
+                directJoinRetriedWpa3 = false;
+                directP2pTried = false;
+                String ssid = override.isEmpty()
+                        ? SceneTest.ssidFor(pass) : override;
+                joinDirectReceiverNow(ssid,
+                        SceneTest.hotspotPassword(pass), false);
+            }
+        });
+    }
+
+    private void showSceneReceiveWaiting(final String pass) {
+        screen = "scene";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("Scene 接收 · 等待连接", () -> cancelScene()));
+        v.addView(Ui.spacer(this, 26));
+        v.addView(Ui.text(this, SceneTest.Stage.STANDBY.label,
+                24, Theme.TEXT, Theme.display()));
+        v.addView(Ui.spacer(this, 8));
+        v.addView(Ui.text(this,
+                "正在加入发送端热点（系统弹窗请确认），发现会话后自动连接，"
+                        + "发送端批准后校验文件差异。落盘 Downloads/ShareBridge。",
+                12, Theme.TEXT_DIM, Theme.body()));
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout card = Ui.card(this);
+        directRecvStatus = Ui.text(this, "正在加入热点…",
+                13, Theme.TEXT_DIM, Theme.body());
+        card.addView(directRecvStatus);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.mono(this, "暗号  " + pass + " · 热点 "
+                + SceneTest.ssidFor(pass), 12, Theme.TEXT_MUTE));
+        v.addView(card);
+        v.addView(Ui.spacer(this, 16));
+        LinearLayout manual = Ui.card(this);
+        manual.addView(Ui.label(this, "手动连接（自动发现失败时）"));
+        manual.addView(Ui.spacer(this, 10));
+        final EditText hostBox = directInput("发送端 IP（如 192.168.43.1）",
+                directGateway == null ? "" : directGateway, false);
+        manual.addView(hostBox);
+        manual.addView(Ui.spacer(this, 12));
+        TextView connect = Ui.button(this, "按暗号连接", Theme.SURFACE_HI, Theme.TEXT);
+        connect.setOnClickListener(x -> {
+            String h = hostBox.getText().toString().trim();
+            if (h.isEmpty()) { toast("请输入发送端 IP"); return; }
+            connectScene(h, TransferEngine.PORT, "对端设备");
+        });
+        Ui.press(connect);
+        manual.addView(connect);
+        v.addView(manual);
+        v.addView(Ui.spacer(this, 26));
+        TextView cancel = Ui.ghost(this, "取消 Scene 接收");
+        cancel.setOnClickListener(x -> cancelScene());
+        v.addView(cancel);
+        swap(v);
+    }
+
+    private void connectScene(String host, int port, String senderName) {
+        if (pull != null) return;
+        perTransferDir = null;
+        pullRootTarget = null;
+        pullStageDir = null;
+        pullBundlePkgs = new ArrayList<>();
+        pullBundleRestoreActive = false;
+        File[] logical = new File[1];
+        File dest = Storage.resolve(this,
+                Storage.defaultDir().getAbsolutePath(), logical);
+        lastLogicalSaveDir = logical[0];
+        TransferEngine.Pull p = new TransferEngine.Pull(host, port,
+                scenePassphrase, dest, deviceName, SceneTest.WORKERS,
+                new PullUi());
+        p.setSceneMode(true);
+        p.setRemoteProvider(remoteProvider(false));
+        pull = p;
+        pullThread = new Thread(p, "scene-pull");
+        pullThread.setDaemon(true);
+        pullThread.setPriority(Thread.MAX_PRIORITY - 1);
+        pullThread.start();
+        sceneStageLabel = SceneTest.Stage.CONFIRMING.label;
+        showPullConnecting(host, scenePassphrase, senderName);
+    }
+
+    /** Cancels the scene session and releases hotspot/locks/service. */
+    private void cancelScene() {
+        directStartCancelled = true;
+        if (sceneSending && share != null) {
+            share.cancel();
+            finishScene(false, "已取消（接收端 .part 位图保留，可续传）", true);
+            return;
+        }
+        if (!sceneSending && pull != null) {
+            // Pull normally reports through onFinished, which builds the
+            // report; .part + bitmap stay on disk for resume. Cancel
+            // during connect suppresses that callback, so guarantee it.
+            pull.cancel();
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (sceneActive && !sceneFinished) {
+                        finishScene(false,
+                                "已取消（.part 位图保留，重连可续传）", false);
+                    }
+                }
+            }, 1500);
+            return;
+        }
+        sceneActive = false;
+        SceneTransferService.stop(this);
+        stopDirectSenderAsync();
+        leaveDirectReceiver();
+        closeSendShell();
+        startDiscovery();
+        showSceneTest();
+    }
+
+    private String sceneLinkActual(boolean sending) {
+        StringBuilder b = new StringBuilder();
+        if (sending && directSession != null) {
+            b.append(directSession.description == null ? ""
+                    : directSession.description);
+            String freq = DirectConfig.frequencyLabel(
+                    directSession.frequencyMhz);
+            if (freq != null) b.append(" · 实际 ").append(freq);
+            else if (directSession.requestedFreqMhz > 0) {
+                b.append(" · 请求信道 ").append(directSession.requestedFreqMhz)
+                        .append("MHz（ch")
+                        .append(SceneTest.channelOfFreq(
+                                directSession.requestedFreqMhz))
+                        .append("），实际频段/带宽读不到");
+            } else {
+                b.append(" · 实际频段/信道/带宽读不到");
+            }
+            if (directSession.ip != null) {
+                b.append(" · ").append(directSession.ip);
+            }
+            return b.toString();
+        }
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wm != null && wm.getConnectionInfo() != null) {
+                android.net.wifi.WifiInfo info = wm.getConnectionInfo();
+                int freq = info.getFrequency();
+                String label = DirectConfig.frequencyLabel(freq);
+                if (label != null) {
+                    b.append("实际 ").append(label)
+                            .append(" · ch").append(SceneTest.channelOfFreq(freq));
+                } else {
+                    b.append("实际频段/信道读不到");
+                }
+                int link = info.getLinkSpeed();
+                if (link > 0) b.append(" · 协商速率 ").append(link).append("Mbps");
+                b.append(" · 实际带宽读不到（系统未提供）");
+                return b.toString();
+            }
+        } catch (Exception ignored) { }
+        return "";
+    }
+
+    /** Builds the report, releases scene resources, shows the result page. */
+    private void finishScene(boolean ok, String msg, boolean sending) {
+        if (sceneFinished) return;
+        sceneFinished = true;
+        stopTicker();
+        SceneTest.Report r = new SceneTest.Report();
+        r.sending = sending;
+        r.ok = ok;
+        r.message = msg == null ? "" : msg;
+        r.bandwidthPrefMhz = sceneBandwidth;
+        r.workers = SceneTest.WORKERS;
+        r.linkActual = sceneLinkActual(sending);
+        String degraded = SceneTransferService.degradedNote();
+        if (sending && share != null) {
+            r.totalBytes = share.total();
+            r.movedBytes = share.stats().bytes.get();
+            r.skippedBytes = share.sceneSkippedBytes();
+            r.resumedBytes = share.sceneResumedBytes();
+            r.fileCount = share.items.size();
+            r.seconds = share.sceneElapsedSeconds();
+            SceneTest.SpeedCurve curve = share.sceneCurve();
+            r.peakBps = curve.peakBps();
+            long target = Math.max(0, r.totalBytes - r.skippedBytes
+                    - r.resumedBytes);
+            r.avg10Bps = curve.avgBpsAtFraction(target, 0.10);
+            r.avg50Bps = curve.avgBpsAtFraction(target, 0.50);
+            r.avg90Bps = curve.avgBpsAtFraction(target, 0.90);
+            if (directSession != null) {
+                r.bandwidthNote = directSession.sceneNote == null ? ""
+                        : directSession.sceneNote;
+            }
+        } else if (!sending && pull != null) {
+            r.totalBytes = pull.total();
+            r.movedBytes = pull.sceneMovedBytes();
+            r.skippedBytes = pull.sceneSkippedBytes();
+            r.resumedBytes = pull.sceneResumedBytes();
+            r.fileCount = pull.items.size();
+            r.seconds = pull.sceneElapsedSeconds();
+            SceneTest.SpeedCurve curve = pull.sceneCurve();
+            r.peakBps = curve.peakBps();
+            long target = Math.max(0, r.totalBytes - r.skippedBytes
+                    - r.resumedBytes);
+            r.avg10Bps = curve.avgBpsAtFraction(target, 0.10);
+            r.avg50Bps = curve.avgBpsAtFraction(target, 0.50);
+            r.avg90Bps = curve.avgBpsAtFraction(target, 0.90);
+            r.destDir = lastLogicalSaveDir == null
+                    ? Storage.defaultDir().getAbsolutePath()
+                    : lastLogicalSaveDir.getAbsolutePath();
+            r.bandwidthNote = "接收端不下发带宽，实际宽度由发送端热点决定";
+            if (pull.sceneNote() != null && !pull.sceneNote().isEmpty()) {
+                degraded = degraded.isEmpty() ? pull.sceneNote()
+                        : degraded + "；" + pull.sceneNote();
+            }
+        }
+        r.degradedNote = degraded;
+        sceneReportText = SceneTest.formatReport(r);
+        lastResult = sceneReportText;
+        AppLog.i("scene", "Scene 测试结束 · " + (ok ? "成功" : "未完成")
+                + " · " + msg);
+        SceneTransferService.stop(this);
+        boolean keepRemote = remoteSessionAlive();
+        if (!keepRemote) {
+            stopDirectSenderAsync();
+            leaveDirectReceiver();
+            closeSendShell();
+            startDiscovery();
+            sceneActive = false;
+            share = null;
+            pull = null;
+        }
+        showSceneReport(ok, sending, keepRemote);
+    }
+
+    private void showSceneReport(boolean ok, boolean sending,
+                                 boolean keepRemote) {
+        screen = "scene";
+        clear();
+        LinearLayout v = Ui.column(this);
+        v.addView(header("Scene 测试 · 结果", this::showSceneTest));
+        v.addView(Ui.spacer(this, 30));
+        TextView mark = Ui.text(this, ok ? "✓" : "!", 46,
+                ok ? Theme.GREEN : Theme.AMBER, Theme.display());
+        mark.setGravity(Gravity.CENTER);
+        v.addView(mark);
+        v.addView(Ui.spacer(this, 12));
+        TextView t = Ui.text(this,
+                ok ? "校验完成" : "测试未完成", 22, Theme.TEXT, Theme.display());
+        t.setGravity(Gravity.CENTER);
+        v.addView(t);
+        v.addView(Ui.spacer(this, 20));
+        LinearLayout card = Ui.card(this);
+        card.addView(Ui.label(this, "测试结果"));
+        card.addView(Ui.spacer(this, 10));
+        TextView rep = Ui.mono(this, sceneReportText, 12, Theme.TEXT_DIM);
+        rep.setTextIsSelectable(true);
+        card.addView(rep);
+        v.addView(card);
+        v.addView(Ui.spacer(this, 16));
+        TextView copy = Ui.button(this, "一键复制测试报告",
+                Theme.ACCENT, 0xFFFFFFFF);
+        copy.setOnClickListener(x -> copySceneReport());
+        Ui.press(copy);
+        v.addView(copy);
+        if (keepRemote) {
+            v.addView(Ui.spacer(this, 12));
+            LinearLayout remoteCard = Ui.card(this);
+            remoteCard.addView(Ui.label(this, "远程文件"));
+            remoteCard.addView(Ui.spacer(this, 8));
+            remoteCard.addView(Ui.text(this,
+                    "连接保持中，可互相浏览、下载、上传；结束会话后释放热点。",
+                    12, Theme.TEXT_DIM, Theme.body()));
+            remoteCard.addView(Ui.spacer(this, 12));
+            TextView openRemote = Ui.button(this, "打开远程文件",
+                    Theme.ACCENT, 0xFFFFFFFF);
+            openRemote.setOnClickListener(x -> openRemoteBrowser());
+            Ui.press(openRemote);
+            remoteCard.addView(openRemote);
+            remoteCard.addView(Ui.spacer(this, 10));
+            TextView endBtn = Ui.ghost(this, "结束会话（断开连接）");
+            endBtn.setOnClickListener(x -> {
+                endRemoteSession();
+                showSceneTest();
+            });
+            remoteCard.addView(endBtn);
+            v.addView(remoteCard);
+        }
+        v.addView(Ui.spacer(this, 12));
+        TextView again = Ui.ghost(this, "返回 Scene 测试板块");
+        again.setOnClickListener(x -> showSceneTest());
+        v.addView(again);
+        v.addView(Ui.spacer(this, 10));
+        TextView home = Ui.ghost(this, "返回首页");
+        home.setOnClickListener(x -> showHome());
+        v.addView(home);
+        swap(v);
+    }
+
     // -------------------------------------------------------- remote files
 
     /**
@@ -8132,7 +9008,9 @@ public class MainActivity extends Activity {
         LinearLayout v = Ui.column(this);
         v.addView(header("远程文件", () -> {
             // Back keeps the session; result/home still offer ending it.
-            if (share != null || pull != null) showResult(true,
+            if (sceneActive && sceneReportText != null) {
+                showSceneReport(true, sceneSending, remoteSessionAlive());
+            } else if (share != null || pull != null) showResult(true,
                     lastResult == null ? "连接保持中" : lastResult, pull != null);
             else showHome();
         }));
@@ -8914,7 +9792,9 @@ public class MainActivity extends Activity {
                 AppLog.i("discover", "发现分享 · " + d.name + "（" + d.host
                         + "）· " + d.count + " 个文件");
             }
-            if (directBound && recvTransport.isDirect() && pull == null
+            if (directBound && (recvTransport.isDirect()
+                            || (sceneActive && !sceneSending))
+                    && pull == null
                     && !d.session.equals(directAutoSession)) {
                 // Joined the sender hotspot and heard its beacon: connect
                 // straight away (sender approval still gates the manifest).
@@ -8926,7 +9806,11 @@ public class MainActivity extends Activity {
                     @Override public void run() {
                         if (directBound && pull == null) {
                             toast("已发现发送端 " + found.name + "，正在连接…");
-                            connect(found.host, found.port, "", found.name);
+                            if (sceneActive && !sceneSending) {
+                                connectScene(found.host, found.port, found.name);
+                            } else {
+                                connect(found.host, found.port, "", found.name);
+                            }
                         }
                     }
                 });

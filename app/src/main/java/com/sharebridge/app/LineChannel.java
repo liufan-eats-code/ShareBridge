@@ -55,7 +55,13 @@ public final class LineChannel implements Closeable {
 
     /** Sends {@code s} verbatim and flushes. */
     public void sendRaw(String s) throws IOException {
-        writeFully(ByteBuffer.wrap(s.getBytes(StandardCharsets.UTF_8)));
+        // Scene pushes control lines from several threads at once
+        // (parallel digesters emit HASH while the transfer thread writes
+        // DONE/SKIP). A half-written line would desync the peer reader,
+        // so one line is made atomic here instead of per call site.
+        synchronized (this) {
+            writeFully(ByteBuffer.wrap(s.getBytes(StandardCharsets.UTF_8)));
+        }
     }
 
     public void send(String line) throws IOException {

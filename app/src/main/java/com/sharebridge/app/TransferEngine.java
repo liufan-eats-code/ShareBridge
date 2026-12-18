@@ -277,6 +277,18 @@ public final class TransferEngine {
         /** Empty directories to recreate on the receiver (unescaped rel paths). */
         public final List<String> dirs = new ArrayList<>();
         private volatile boolean autoApprove = false;
+        // --- Scene test mode (对标 Scene FastShare; see SceneTest) ---
+        private volatile boolean sceneMode;
+        private volatile boolean peerScene;
+        private volatile LineChannel sceneCtl;
+        private volatile boolean sceneManifestSent;
+        private volatile boolean sceneFirstGet;
+        private final AtomicLong sceneSkippedBytes = new AtomicLong();
+        private final AtomicLong sceneResumedBytes = new AtomicLong();
+        private final SceneTest.SpeedCurve sceneCurve = new SceneTest.SpeedCurve();
+        private volatile long sceneStartNanos;
+        private volatile long sceneEndNanos;
+        private final AtomicLong sceneLastSample = new AtomicLong();
         // --- post-connection remote file access (远程文件) ---
         private volatile RemoteFiles.Provider remoteProvider;
         private volatile boolean peerSupportsRemote;
@@ -339,6 +351,43 @@ public final class TransferEngine {
 
         /** Self-test / host-test only: approve the first peer without UI. */
         public void setAutoApprove(boolean v) { autoApprove = v; }
+
+        /**
+         * Scene test mode: hashes are computed in parallel and pushed to
+         * the receiver as HASH lines instead of blocking the manifest,
+         * GET connections may be kept alive for consecutive chunks, and
+         * SKIP/RESUMED reports feed the test report. Normal shares are
+         * byte-for-byte unchanged.
+         */
+        public void setSceneMode(boolean v) { sceneMode = v; }
+        public boolean sceneMode() { return sceneMode; }
+        public long sceneSkippedBytes() { return sceneSkippedBytes.get(); }
+        public long sceneResumedBytes() { return sceneResumedBytes.get(); }
+        public SceneTest.SpeedCurve sceneCurve() { return sceneCurve; }
+        public double sceneElapsedSeconds() {
+            if (sceneStartNanos == 0) return 0;
+            long end = sceneEndNanos != 0 ? sceneEndNanos : System.nanoTime();
+            return (end - sceneStartNanos) / 1e9;
+        }
+
+        private void sceneSample() {
+            long now = System.nanoTime();
+            long last = sceneLastSample.get();
+            if (now - last < 250_000_000L) return;
+            if (sceneLastSample.compareAndSet(last, now)) {
+                sceneCurve.sample(now, stats.bytes.get());
+            }
+        }
+
+        /** Pushes one HASH line once the manifest is out (scene only). */
+        private void pushHash(int idx, String sha) {
+            LineChannel ch = sceneCtl;
+            if (!sceneMode || !peerScene || ch == null || !sceneManifestSent
+                    || sha == null) return;
+            try {
+                synchronized (ch) { ch.send("HASH " + idx + " " + sha); }
+            } catch (Exception ignored) { }
+        }
 
         /** Enables serving remote-file commands to the approved peer. */
         public void setRemoteProvider(RemoteFiles.Provider p) { remoteProvider = p; }
@@ -416,6 +465,38 @@ public final class TransferEngine {
 
         /** Computes the manifest hash once per file, before the first peer asks. */
         private void prepareHashes() {
+            if (sceneMode) {
+                // Scene: never block the manifest on hashing. Hash in
+                // parallel with hotspot setup / approval / transfer and
+                // push each result as a HASH line; the receiver digests
+                // while receiving and only compares at the end.
+                hashesReady.countDown();
+                for (int i = 0; i < items.size(); i++) {
+                    Item it = items.get(i);
+                    if (cancelled.get()) return;
+                    if (it.size == 0) {
+                        try {
+                            it.sha256 = Fmt.sha256(new java.io.ByteArrayInputStream(
+                                    new byte[0]), 0, null);
+                        } catch (Exception ignored) { }
+                        pushHash(i, it.sha256);
+                        continue;
+                    }
+                    try {
+                        InputStream in = sources.get(i).openStream();
+                        try {
+                            it.sha256 = Fmt.sha256(in, it.size, null);
+                        } finally {
+                            closeQuietly(in);
+                        }
+                        pushHash(i, it.sha256);
+                    } catch (Exception e) {
+                        AppLog.w("scene", "哈希计算失败 " + it.name()
+                                + ": " + e.getMessage());
+                    }
+                }
+                return;
+            }
             try {
                 long totalBytes = 0;
                 for (Item it : items) totalBytes += it.size;
@@ -490,6 +571,7 @@ public final class TransferEngine {
                     synchronized (open) { open.add(s); }
                     Thread t = new Thread(new Conn(s), "conn");
                     t.setDaemon(true);
+                    if (sceneMode) t.setPriority(Thread.MAX_PRIORITY - 1);
                     t.start();
                 }
             } catch (IOException e) {
@@ -679,6 +761,7 @@ public final class TransferEngine {
                 // we may add a REMOTE line to the manifest preamble. Older
                 // receivers never send it and see the exact old byte stream.
                 peerSupportsRemote = hp.length > 3 && "R1".equals(hp[3]);
+                peerScene = hp.length > 4 && "S1".equals(hp[4]);
                 String ip = peerIp();
 
                 synchronized (approvalLock) {
@@ -739,13 +822,22 @@ public final class TransferEngine {
                 }
 
                 AppLog.i("pair", "已批准连接 · " + peerName + "（" + ip + "）");
+                sceneCtl = ch;
                 ch.sendRaw(MAGIC + "sender|" + Fmt.escape(deviceName) + "|" + nonce + "\n");
-                // The manifest must carry final hashes; wait for the background
-                // digester, which for a game-sized file can take a while. No
-                // socket read happens here, so SoTimeout cannot fire.
-                try { hashesReady.await(30, TimeUnit.MINUTES); }
-                catch (InterruptedException ignored) { }
+                if (!sceneMode) {
+                    // The manifest must carry final hashes; wait for the
+                    // background digester, which for a game-sized file can
+                    // take a while. No socket read happens here, so
+                    // SoTimeout cannot fire. Scene mode hashes in parallel
+                    // and pushes HASH lines instead (see prepareHashes).
+                    try { hashesReady.await(30, TimeUnit.MINUTES); }
+                    catch (InterruptedException ignored) { }
+                }
                 ch.send("TOKEN " + token);
+                if (sceneMode && peerScene) {
+                    ch.send("SCENE 1 workers=" + SceneTest.WORKERS
+                            + " chunk=" + SceneTest.CHUNK_BYTES);
+                }
                 if (peerSupportsRemote) {
                     RemoteFiles.Provider rp = remoteProvider;
                     boolean en = rp != null && rp.enabled();
@@ -761,14 +853,29 @@ public final class TransferEngine {
                             + " " + it.mtime + " " + it.rel);
                 }
                 ch.send("END");
+                sceneManifestSent = true;
+                if (sceneMode && peerScene) {
+                    // Flush hashes the parallel digester already finished;
+                    // later ones are pushed by pushHash as they land.
+                    for (int i = 0; i < items.size(); i++) {
+                        pushHash(i, items.get(i).sha256);
+                    }
+                }
                 // Receiver consent wait is capped at 120s on its side.
                 socket.socket().setSoTimeout(150000);
                 String reply = ch.readRequired();
                 if (reply.startsWith("ACCEPT")) {
                     accepted = true;
+                    sceneStartNanos = System.nanoTime();
+                    sceneCurve.sample(sceneStartNanos, 0);
                     AppLog.i("share", "接收端已确认，开始发送");
                     String where = reply.length() > 7 ? Fmt.unescape(reply.substring(7)) : "";
-                    listener.onState("sending", "接收端已确认" + (where.isEmpty() ? "" : " · " + where));
+                    if (sceneMode) {
+                        listener.onState("verifying",
+                                SceneTest.Stage.VERIFYING.label);
+                    } else {
+                        listener.onState("sending", "接收端已确认" + (where.isEmpty() ? "" : " · " + where));
+                    }
                 } else {
                     AppLog.w("share", "接收端拒绝了本次传输");
                     listener.onFinished(false, "接收端拒绝了本次传输");
@@ -799,16 +906,49 @@ public final class TransferEngine {
                                             en ? RemoteFs.scopeLabel(lvl) : "disabled");
                                 } catch (NumberFormatException ignored) { }
                             }
-                        } else if (line.startsWith("DONE ")) {
-                            int idx = Integer.parseInt(line.substring(5).trim());
+                        } else if (line.startsWith("SKIP ")) {
+                            // Peer-supplied numbers: never let a malformed
+                            // line take the control loop down.
+                            String[] sp = line.split(" ");
+                            int idx = -1;
+                            long n = 0;
+                            try {
+                                if (sp.length > 1) idx = Integer.parseInt(sp[1]);
+                                if (sp.length > 2) n = Long.parseLong(sp[2]);
+                            } catch (NumberFormatException ignored) { }
+                            if (n > 0) sceneSkippedBytes.addAndGet(n);
                             if (idx >= 0 && idx < items.size()) {
                                 Item it = items.get(idx);
+                                it.done.set(it.size);
                                 it.verified = true;
                                 listener.onItemDone(it);
+                            }
+                            AppLog.i("scene", "对方跳过相同文件 · " + Fmt.bytes(n));
+                        } else if (line.startsWith("RESUMED ")) {
+                            String[] sp = line.split(" ");
+                            long n = 0;
+                            try {
+                                if (sp.length > 2) n = Long.parseLong(sp[2]);
+                            } catch (NumberFormatException ignored) { }
+                            if (n > 0) sceneResumedBytes.addAndGet(n);
+                            AppLog.i("scene", "对方续传复用 · " + Fmt.bytes(n));
+                        } else if (line.startsWith("DONE ")) {
+                            int idx;
+                            try { idx = Integer.parseInt(line.substring(5).trim()); }
+                            catch (NumberFormatException e) { idx = -1; }
+                            if (idx >= 0 && idx < items.size()) {
+                                Item it = items.get(idx);
+                                // SKIP already announced this file and set
+                                // verified; the receiver follows every SKIP
+                                // with DONE, which must not notify twice.
+                                if (!it.verified) listener.onItemDone(it);
+                                it.verified = true;
                             }
                         } else if (line.startsWith("FAIL ")) {
                             failures++;
                         } else if (line.startsWith("FINISH")) {
+                            sceneEndNanos = System.nanoTime();
+                            sceneCurve.sample(sceneEndNanos, stats.bytes.get());
                             // Decide session retention BEFORE notifying the UI.
                             // onFinished runs on the main thread and reads
                             // sessionKept through remoteSessionAlive(); setting
@@ -884,9 +1024,40 @@ public final class TransferEngine {
                 serving = false;
             }
 
+            /**
+             * Serves one GET range. Scene receivers append a K flag and
+             * reuse this connection for consecutive chunks (worker long
+             * connection, no per-chunk handshake / TCP slow-start); the
+             * loop then reads the next GET line on the same socket.
+             * Peers without K (every normal-mode receiver) get the exact
+             * old behaviour: bytes, shutdownOutput, close.
+             */
             private void range(LineChannel ch, String rest) throws IOException {
+                String current = rest;
+                stats.conns++;
+                try {
+                    while (current != null) {
+                        boolean keepAlive = serveRange(ch, current);
+                        if (!keepAlive || cancelled.get()) return;
+                        String next;
+                        try {
+                            next = ch.read();
+                        } catch (IOException e) {
+                            return;
+                        }
+                        if (next == null || !next.startsWith("GET ")) return;
+                        current = next.substring(4);
+                    }
+                } finally {
+                    stats.conns--;
+                }
+            }
+
+            /** Returns true when the peer asked to keep the connection. */
+            private boolean serveRange(LineChannel ch, String rest) throws IOException {
                 String[] p = rest.split(" ");
-                if (p.length < 4) { ch.send("ERR bad-range"); return; }
+                if (p.length < 4) { ch.send("ERR bad-range"); return false; }
+                boolean keepAlive = sceneMode && p.length > 4 && "K".equals(p[4]);
                 int idx;
                 long start, len;
                 try {
@@ -895,7 +1066,7 @@ public final class TransferEngine {
                     len = Long.parseLong(p[2]);
                 } catch (NumberFormatException e) {
                     ch.send("ERR bad-range");
-                    return;
+                    return false;
                 }
                 boolean approved;
                 String okIp;
@@ -903,26 +1074,29 @@ public final class TransferEngine {
                     approved = peerApproved;
                     okIp = approvedIp;
                 }
-                if (!approved) { ch.send("ERR not-approved"); return; }
-                if (okIp == null || !okIp.equals(peerIp())) { ch.send("ERR bad-peer"); return; }
+                if (!approved) { ch.send("ERR not-approved"); return false; }
+                if (okIp == null || !okIp.equals(peerIp())) { ch.send("ERR bad-peer"); return false; }
                 if (!MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8),
                         p[3].getBytes(StandardCharsets.UTF_8))) {
                     ch.send("ERR bad-token");
-                    return;
+                    return false;
                 }
-                if (idx < 0 || idx >= sources.size()) { ch.send("ERR bad-index"); return; }
+                if (idx < 0 || idx >= sources.size()) { ch.send("ERR bad-index"); return false; }
                 Source src = sources.get(idx);
                 long fileLen = src.size();
                 if (len <= 0 || start < 0 || start > fileLen || start > Long.MAX_VALUE - len) {
                     ch.send("ERR bad-offset");
-                    return;
+                    return false;
                 }
                 long end = Math.min(fileLen, start + len);
                 long want = end - start;
                 ch.send("OK " + want);
+                if (sceneMode && !sceneFirstGet) {
+                    sceneFirstGet = true;
+                    listener.onState("transferring", SceneTest.Stage.TRANSFERRING.label);
+                }
 
                 SocketChannel sc = ch.channel();
-                stats.conns++;
                 try {
                     FileChannel cached = channelFor(idx);
                     stats.currentFile = src.name();
@@ -943,24 +1117,21 @@ public final class TransferEngine {
                                         (int) Math.min(buf.length, end - pos));
                                 if (n < 0) break;
                                 if (n == 0) continue;
-                                // Wrap, do not copy: a direct buffer here
-                                // would cost an extra 2 MB memcpy and 2 MB
-                                // of direct memory per range connection.
                                 ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
                                 while (bb.hasRemaining()) sc.write(bb);
                                 pos += n;
                                 stats.copyBytes.addAndGet(n);
                                 stats.add(n);
+                                if (sceneMode) sceneSample();
                             }
                         } finally {
                             closeQuietly(in);
                         }
-                        try { sc.shutdownOutput(); } catch (IOException ignored) { }
-                        return;
+                        if (!keepAlive) {
+                            try { sc.shutdownOutput(); } catch (IOException ignored) { }
+                        }
+                        return keepAlive && pos >= end;
                     }
-                    // Reused by every fallback copy on this connection; a
-                    // fresh allocation per transferTo() short read would leak
-                    // direct memory under load.
                     ByteBuffer copyBuf = null;
                     while (pos < end && !cancelled.get()) {
                         long n = Math.min(end - pos, CHUNK);
@@ -982,12 +1153,15 @@ public final class TransferEngine {
                         }
                         pos += moved;
                         stats.add(moved);
+                        if (sceneMode) sceneSample();
                     }
-                    try { sc.shutdownOutput(); } catch (IOException ignored) { }
+                    if (!keepAlive) {
+                        try { sc.shutdownOutput(); } catch (IOException ignored) { }
+                    }
+                    return keepAlive && pos >= end;
                 } catch (IOException e) {
                     // a broken range connection is normal when a peer cancels
-                } finally {
-                    stats.conns--;
+                    return false;
                 }
             }
         }
@@ -1054,6 +1228,21 @@ public final class TransferEngine {
         private volatile boolean endedLocally;
         private final java.util.Set<SocketChannel> rangeSockets =
                 java.util.Collections.synchronizedSet(new java.util.HashSet<SocketChannel>());
+        // --- Scene test mode (see SceneTest) ---
+        private volatile boolean sceneMode;
+        private volatile boolean peerScene;
+        private final AtomicLong sceneSkippedBytes = new AtomicLong();
+        private final AtomicLong sceneResumedBytes = new AtomicLong();
+        private final SceneTest.SpeedCurve sceneCurve = new SceneTest.SpeedCurve();
+        private volatile long sceneStartNanos;
+        private volatile long sceneEndNanos;
+        private final Object sceneHashLock = new Object();
+        private final java.util.Set<Integer> sceneSkip =
+                java.util.Collections.synchronizedSet(new HashSet<Integer>());
+        /** null = unknown, TRUE = sender honours keep-alive GET, FALSE = fall back. */
+        private volatile Boolean sceneKeepAlive;
+        private volatile Thread sceneCtlReader;
+        private volatile String sceneNote = "";
 
         public Pull(String host, int port, String code, File saveDir, String deviceName, Listener l) {
             this(host, port, code, saveDir, deviceName, 0, l);
@@ -1072,8 +1261,32 @@ public final class TransferEngine {
 
         /** Effective per-file connection count, resolving auto once per transfer. */
         private int effectiveWorkers() {
+            if (sceneMode) return SceneTest.WORKERS;
             if (workers > 0) return Math.min(MAX_WORKERS, Math.max(1, workers));
             return autoWorkers(total(), items.size());
+        }
+
+        /**
+         * Scene test mode: fixed 8 workers on long connections, diff-only
+         * skip, .part bitmap resume, streaming SHA-256 while receiving.
+         * Normal pulls are unchanged.
+         */
+        public void setSceneMode(boolean v) { sceneMode = v; }
+        public boolean sceneMode() { return sceneMode; }
+        public boolean peerScene() { return peerScene; }
+        public long sceneSkippedBytes() { return sceneSkippedBytes.get(); }
+        public long sceneResumedBytes() { return sceneResumedBytes.get(); }
+        public SceneTest.SpeedCurve sceneCurve() { return sceneCurve; }
+        public String sceneNote() { return sceneNote; }
+        /** Bytes that actually crossed the wire (excludes skip/resume). */
+        public long sceneMovedBytes() {
+            return Math.max(0, stats.bytes.get()
+                    - sceneSkippedBytes.get() - sceneResumedBytes.get());
+        }
+        public double sceneElapsedSeconds() {
+            if (sceneStartNanos == 0) return 0;
+            long end = sceneEndNanos != 0 ? sceneEndNanos : System.nanoTime();
+            return (end - sceneStartNanos) / 1e9;
         }
 
         public Stats stats() { return stats; }
@@ -1094,6 +1307,13 @@ public final class TransferEngine {
          * reach and the UI never said "对方已断开".
          */
         private void awaitRemoteEnd(LineChannel ctl) {
+            if (sceneMode && sceneCtlReader != null) {
+                // The scene control reader already owns HASH/ABORT lines
+                // on this link; it performs the same teardown on ABORT.
+                try { sceneCtlReader.join(); }
+                catch (InterruptedException ignored) { }
+                return;
+            }
             try {
                 // No read timeout while kept: an idle session is a valid state,
                 // and a spurious timeout here would tear down a live host.
@@ -1170,7 +1390,8 @@ public final class TransferEngine {
                 ctl = new LineChannel(s);
                 ctlChannel = ctl;
                 String manual = (code == null || code.trim().isEmpty()) ? "-" : code.trim();
-                ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual + " R1");
+                ctl.send("HELLO " + Fmt.tag() + " " + Fmt.escape(deviceName) + " " + manual
+                        + " R1" + (sceneMode ? " S1" : ""));
                 listener.onState("connecting", "已连接，等待发送端批准…");
                 String head = ctl.readRequired();
                 if (head.startsWith("ERR")) {
@@ -1186,19 +1407,24 @@ public final class TransferEngine {
                 if (!isHex(token, 32)) throw new IOException("会话令牌格式无效");
 
                 String dirsLine = ctl.readRequired();
-                if (dirsLine.startsWith("REMOTE ")) {
-                    // Sender's remote host lives on the share listener itself.
-                    String[] rp = dirsLine.split(" ");
-                    if (rp.length >= 4) {
-                        boolean en = "1".equals(rp[1]);
-                        int lvl = 0;
-                        try { lvl = Integer.parseInt(rp[2]); }
-                        catch (NumberFormatException ignored) { }
-                        peerRemote = new RemoteFiles.Peer(host, port, token, lvl,
-                                Fmt.unescape(rp[3]), en, senderName);
-                        AppLog.i("remote", "对方远程文件"
-                                + (en ? "已开放 · " + RemoteFs.scopeLabel(lvl)
-                                      : "未开放（对方关闭了允许远程访问）"));
+                while (dirsLine.startsWith("REMOTE ") || dirsLine.startsWith("SCENE ")) {
+                    if (dirsLine.startsWith("SCENE ")) {
+                        peerScene = true;
+                        AppLog.i("scene", "对方支持 Scene 模式 · " + dirsLine);
+                    } else {
+                        // Sender's remote host lives on the share listener itself.
+                        String[] rp = dirsLine.split(" ");
+                        if (rp.length >= 4) {
+                            boolean en = "1".equals(rp[1]);
+                            int lvl = 0;
+                            try { lvl = Integer.parseInt(rp[2]); }
+                            catch (NumberFormatException ignored) { }
+                            peerRemote = new RemoteFiles.Peer(host, port, token, lvl,
+                                    Fmt.unescape(rp[3]), en, senderName);
+                            AppLog.i("remote", "对方远程文件"
+                                    + (en ? "已开放 · " + RemoteFs.scopeLabel(lvl)
+                                          : "未开放（对方关闭了允许远程访问）"));
+                        }
                     }
                     dirsLine = ctl.readRequired();
                 }
@@ -1292,9 +1518,24 @@ public final class TransferEngine {
                     }
                 }
 
-                listener.onState("transferring", "正在接收");
+                if (sceneMode) {
+                    sceneStartNanos = System.nanoTime();
+                    sceneCurve.sample(sceneStartNanos, 0);
+                    startSceneCtlReader(ctl);
+                    if (!peerScene) {
+                        sceneNote = "对方未声明 Scene 支持，长连接/哈希推送不可用，"
+                                + "已回退每 chunk 建连与清单哈希";
+                        AppLog.w("scene", sceneNote);
+                    }
+                    listener.onState("verifying", SceneTest.Stage.VERIFYING.label);
+                    sceneVerifyDiff(ctl);
+                }
+                listener.onState("transferring",
+                        sceneMode ? SceneTest.Stage.TRANSFERRING.label : "正在接收");
                 long t0 = System.nanoTime();
                 pullAll(ctl);
+                sceneEndNanos = System.nanoTime();
+                if (sceneMode) sceneCurve.sample(sceneEndNanos, sceneMovedBytes());
                 double secs = (System.nanoTime() - t0) / 1e9;
                 if (cancelled.get()) {
                     AppLog.w("recv", "接收已取消");
@@ -1394,10 +1635,544 @@ public final class TransferEngine {
             return dest;
         }
 
+
+        // ------------------------------------------------------ scene mode
+
+        /**
+         * Scene control-link reader: HASH lines pushed by the sender's
+         * parallel digester, plus ABORT for a kept remote session. Runs
+         * from ACCEPT until the link closes; normal mode never starts it
+         * (its control link is read only by awaitRemoteEnd).
+         */
+        private void startSceneCtlReader(final LineChannel ctl) {
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        String line;
+                        while ((line = ctl.read()) != null) {
+                            if (line.startsWith("HASH ")) {
+                                String[] hp = line.split(" ");
+                                if (hp.length >= 3) {
+                                    try {
+                                        int idx = Integer.parseInt(hp[1]);
+                                        if (idx >= 0 && idx < items.size()
+                                                && isHex(hp[2], 64)) {
+                                            items.get(idx).sha256 = hp[2];
+                                            synchronized (sceneHashLock) {
+                                                sceneHashLock.notifyAll();
+                                            }
+                                        }
+                                    } catch (NumberFormatException ignored) { }
+                                }
+                            } else if (line.startsWith("ABORT")) {
+                                break;
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                    synchronized (sceneHashLock) { sceneHashLock.notifyAll(); }
+                    if (sessionKept && !endedLocally && !cancelled.get()) {
+                        sessionKept = false;
+                        RemoteFiles.Host h = remoteHost;
+                        remoteHost = null;
+                        if (h != null) h.stop();
+                        AppLog.i("remote", "对方已断开，远程会话结束");
+                        try {
+                            listener.onState("remote-ended", "对方已断开连接");
+                        } catch (RuntimeException ignored) { }
+                    }
+                }
+            }, "scene-ctl");
+            t.setDaemon(true);
+            sceneCtlReader = t;
+            t.start();
+        }
+
+        /** Waits (bounded) for the sender's parallel hash of one item. */
+        private boolean waitSceneHash(Item it, long timeoutMs) {
+            if (it.sha256 != null) return true;
+            if (!peerScene) return false;
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            synchronized (sceneHashLock) {
+                while (it.sha256 == null && !cancelled.get()) {
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) break;
+                    try { sceneHashLock.wait(left); }
+                    catch (InterruptedException e) { break; }
+                }
+            }
+            return it.sha256 != null;
+        }
+
+        /**
+         * Verifying stage （正在校验文件差异…): same name + size + SHA-256
+         * already in Downloads/ShareBridge is skipped without moving a
+         * byte. Local hashes run in parallel; manifest hashes may still
+         * be arriving via HASH lines, so candidates wait briefly for them.
+         */
+        private void sceneVerifyDiff(LineChannel ctl) {
+            final List<Item> candidates = new ArrayList<>();
+            for (Item it : items) {
+                if (it.size == 0) continue;
+                try {
+                    File dest = checkedDest(it.rel);
+                    if (dest.isFile() && dest.length() == it.size) {
+                        candidates.add(it);
+                    }
+                } catch (IOException ignored) { }
+            }
+            if (candidates.isEmpty()) return;
+            final java.util.Map<Integer, String> localHash =
+                    java.util.Collections.synchronizedMap(
+                            new java.util.HashMap<Integer, String>());
+            List<Thread> ts = new ArrayList<>();
+            final java.util.concurrent.atomic.AtomicInteger next =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            int n = Math.min(4, candidates.size());
+            for (int i = 0; i < n; i++) {
+                Thread t = new Thread(new Runnable() {
+                    @Override public void run() {
+                        int k;
+                        while ((k = next.getAndIncrement()) < candidates.size()) {
+                            Item it = candidates.get(k);
+                            try {
+                                File dest = checkedDest(it.rel);
+                                localHash.put(it.index, Fmt.sha256(dest, null));
+                            } catch (Exception ignored) { }
+                        }
+                    }
+                }, "scene-diff-" + i);
+                t.setDaemon(true);
+                ts.add(t);
+                t.start();
+            }
+            for (Thread t : ts) {
+                try { t.join(); } catch (InterruptedException ignored) { }
+            }
+            for (Item it : candidates) {
+                if (cancelled.get()) return;
+                String local = localHash.get(it.index);
+                if (local == null) continue;
+                waitSceneHash(it, 20_000);
+                SceneTest.Diff d = SceneTest.decide(it.size, it.sha256,
+                        true, it.size, local, false, 0);
+                if (d == SceneTest.Diff.SKIP_IDENTICAL) {
+                    try {
+                        File dest = checkedDest(it.rel);
+                        if (it.mtime > 0) dest.setLastModified(it.mtime);
+                    } catch (IOException ignored) { }
+                    sceneSkip.add(it.index);
+                    it.done.set(it.size);
+                    it.verified = true;
+                    stats.add(it.size);
+                    sceneSkippedBytes.addAndGet(it.size);
+                    listener.onItemDone(it);
+                    try {
+                        ctl.send("SKIP " + it.index + " " + it.size);
+                        ctl.send("DONE " + it.index);
+                    } catch (IOException ignored) { }
+                    AppLog.i("scene", "差异校验跳过相同文件 " + it.name()
+                            + " · " + Fmt.bytes(it.size));
+                }
+            }
+        }
+
+        private File sceneSidecar(File part) {
+            return new File(part.getAbsolutePath() + ".bitmap");
+        }
+
+        private SceneTest.ResumeBitmap loadSceneBitmap(File part, Item it) {
+            File side = sceneSidecar(part);
+            if (!part.isFile() || !side.isFile()) return null;
+            try {
+                byte[] raw = new byte[(int) Math.min(1 << 20, side.length())];
+                java.io.FileInputStream in = new java.io.FileInputStream(side);
+                int got = 0;
+                try {
+                    int r;
+                    while (got < raw.length
+                            && (r = in.read(raw, got, raw.length - got)) > 0) {
+                        got += r;
+                    }
+                } finally {
+                    in.close();
+                }
+                SceneTest.ResumeBitmap bm = SceneTest.ResumeBitmap.decode(
+                        new String(raw, 0, got, StandardCharsets.UTF_8));
+                if (bm == null || !bm.matches(it.size, it.sha256)) return null;
+                if (bm.chunkBytes != SceneTest.CHUNK_BYTES) return null;
+                return bm;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        private void saveSceneBitmap(File part, SceneTest.ResumeBitmap bm) {
+            File side = sceneSidecar(part);
+            try {
+                java.io.FileOutputStream out = new java.io.FileOutputStream(side);
+                try {
+                    out.write(bm.encode().getBytes(StandardCharsets.UTF_8));
+                } finally {
+                    out.close();
+                }
+            } catch (Exception ignored) { }
+        }
+
+        /**
+         * Streaming SHA-256 over the contiguous completed prefix of the
+         * .part file, so verification overlaps the transfer and only the
+         * final comparison remains when the last chunk lands.
+         */
+        private static final class SceneHasher implements Runnable {
+            final File part;
+            final SceneTest.ResumeBitmap bitmap;
+            final AtomicBoolean stop = new AtomicBoolean();
+            volatile String digest;
+            volatile boolean failed;
+
+            SceneHasher(File part, SceneTest.ResumeBitmap bitmap) {
+                this.part = part;
+                this.bitmap = bitmap;
+            }
+
+            @Override public void run() {
+                RandomAccessFile raf = null;
+                try {
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    raf = new RandomAccessFile(part, "r");
+                    byte[] buf = new byte[256 * 1024];
+                    long hashed = 0;
+                    while (!stop.get()) {
+                        long prefix = bitmap.contiguousPrefixBytes();
+                        if (prefix > hashed) {
+                            raf.seek(hashed);
+                            long want = prefix - hashed;
+                            while (want > 0 && !stop.get()) {
+                                int r = raf.read(buf, 0,
+                                        (int) Math.min(buf.length, want));
+                                if (r < 0) { failed = true; return; }
+                                md.update(buf, 0, r);
+                                hashed += r;
+                                want -= r;
+                            }
+                        }
+                        if (bitmap.complete() && hashed >= bitmap.size) {
+                            digest = Fmt.hex(md.digest());
+                            return;
+                        }
+                        Thread.sleep(40);
+                    }
+                } catch (Exception e) {
+                    failed = true;
+                } finally {
+                    closeQuietly(raf);
+                }
+            }
+        }
+
+        /**
+         * One scene file: resume from the .part bitmap when usable, pull
+         * missing chunks with 8 long-connection workers, digest while
+         * receiving, compare size + SHA-256, rename. On cancel/failure
+         * the .part + bitmap stay for the next attempt (normal mode
+         * deletes .part up front; scene mode never does).
+         */
+        private void pullSceneFile(final Item it, File dest,
+                                   LineChannel ctl, long total) {
+            File part = new File(dest.getAbsolutePath() + ".part");
+            try {
+                File parent = dest.getParentFile();
+                if (parent != null && !parent.isDirectory() && !parent.mkdirs()
+                        && !parent.isDirectory()) {
+                    throw new IOException("无法创建目录 " + parent);
+                }
+                SceneTest.ResumeBitmap bitmap = loadSceneBitmap(part, it);
+                long resumed = 0;
+                if (bitmap != null) {
+                    resumed = bitmap.doneBytes();
+                } else {
+                    bitmap = new SceneTest.ResumeBitmap(
+                            it.size, SceneTest.CHUNK_BYTES, it.sha256);
+                    if (part.exists() && !part.delete()) {
+                        throw new IOException("无法清理旧分片 " + part.getName());
+                    }
+                    File side = sceneSidecar(part);
+                    if (side.exists()) side.delete();
+                }
+                if (resumed > 0) {
+                    sceneResumedBytes.addAndGet(resumed);
+                    stats.add(resumed);
+                    it.done.set(resumed);
+                    try { ctl.send("RESUMED " + it.index + " " + resumed); }
+                    catch (IOException ignored) { }
+                    AppLog.i("scene", "续传 " + it.name() + " · 已有 "
+                            + Fmt.bytes(resumed) + " / " + Fmt.bytes(it.size));
+                }
+                stats.currentFile = it.name();
+                stats.currentIndex = it.index + 1;
+                stats.currentCount = items.size();
+                stats.currentSize = it.size;
+                stats.currentDone.set(resumed);
+                if (shouldPreallocate(it.size) && part.length() < it.size) {
+                    boolean alloc = preallocate(part, it.size);
+                    AppLog.i("scene", "预分配 " + it.name() + " · "
+                            + Fmt.bytes(it.size)
+                            + (alloc ? " · fallocate" : " · 扩展长度"));
+                } else if (!part.exists()) {
+                    new FileOutputStream(part).close();
+                }
+                saveSceneBitmap(part, bitmap);
+
+                final SceneTest.ResumeBitmap bm = bitmap;
+                final SceneHasher hasher = new SceneHasher(part, bm);
+                Thread hashThread = new Thread(hasher, "scene-hash-" + it.index);
+                hashThread.setDaemon(true);
+                hashThread.start();
+
+                final List<Integer> missing = bm.missingChunks();
+                final java.util.concurrent.atomic.AtomicInteger nextChunk =
+                        new java.util.concurrent.atomic.AtomicInteger();
+                final List<String> errs = new ArrayList<>();
+                final long fileT0 = System.nanoTime();
+                AppLog.i("scene", "开始接收 " + it.name() + " · "
+                        + Fmt.bytes(it.size) + " · workers=" + SceneTest.WORKERS
+                        + " · 缺失 chunk " + missing.size() + "/" + bm.chunkCount());
+                List<Thread> ts = new ArrayList<>();
+                for (int w = 0; w < SceneTest.WORKERS; w++) {
+                    Thread t = new Thread(new Runnable() {
+                        @Override public void run() {
+                            SceneWorkerConn conn = new SceneWorkerConn();
+                            ByteBuffer io = ByteBuffer.allocateDirect(ioBufferBytes());
+                            try {
+                                int k;
+                                while (!cancelled.get()
+                                        && (k = nextChunk.getAndIncrement())
+                                                < missing.size()) {
+                                    int chunkIdx = missing.get(k);
+                                    long from = bm.chunkStart(chunkIdx);
+                                    long len = bm.chunkLength(chunkIdx);
+                                    try {
+                                        conn.fetch(it, part, from, len, io);
+                                    } catch (Exception e) {
+                                        synchronized (errs) {
+                                            errs.add(e.getMessage());
+                                        }
+                                        return;
+                                    }
+                                    bm.markDone(chunkIdx);
+                                    saveSceneBitmap(part, bm);
+                                }
+                            } finally {
+                                conn.close();
+                            }
+                        }
+                    }, "scene-pull-" + it.index + "-" + w);
+                    t.setDaemon(true);
+                    t.setPriority(Thread.MAX_PRIORITY - 1);
+                    ts.add(t);
+                    t.start();
+                }
+                final Thread reporter = new Thread(new Runnable() {
+                    @Override public void run() {
+                        while (!Thread.currentThread().isInterrupted()) {
+                            report(total, false);
+                            sceneCurve.sample(System.nanoTime(),
+                                    sceneMovedBytes());
+                            try { Thread.sleep(250); }
+                            catch (InterruptedException e) { return; }
+                        }
+                    }
+                }, "scene-progress-" + it.index);
+                reporter.setDaemon(true);
+                reporter.start();
+                for (Thread t : ts) {
+                    try { t.join(); } catch (InterruptedException ignored) { }
+                }
+                reporter.interrupt();
+                if (cancelled.get() || !errs.isEmpty()) {
+                    hasher.stop.set(true);
+                    saveSceneBitmap(part, bm);
+                    if (!cancelled.get()) {
+                        it.error = errs.get(0)
+                                + "（.part 位图已保留，重连可续传）";
+                        try {
+                            ctl.send("FAIL " + it.index + " "
+                                    + Fmt.escape(it.error));
+                        } catch (IOException ignored) { }
+                    }
+                    return;
+                }
+                // One durability flush before the final comparison.
+                forceOnce(part);
+                listener.onState("verifying",
+                        "校验 " + it.name() + "（边传边算，完成后只比对）");
+                try { hashThread.join(120_000); }
+                catch (InterruptedException ignored) { }
+                String got = hasher.digest;
+                if (got == null) {
+                    hasher.stop.set(true);
+                    got = Fmt.sha256(part, null);
+                }
+                waitSceneHash(it, 120_000);
+                if (it.sha256 != null && !it.sha256.equalsIgnoreCase(got)) {
+                    it.error = "SHA-256 不匹配";
+                    try {
+                        ctl.send("FAIL " + it.index + " "
+                                + Fmt.escape(it.error));
+                    } catch (IOException ignored) { }
+                    return;
+                }
+                if (it.sha256 == null) {
+                    sceneNote = "清单哈希未到达，仅按大小校验 " + it.name();
+                    AppLog.w("scene", sceneNote);
+                }
+                if (dest.exists()) dest.delete();
+                if (!part.renameTo(dest)) {
+                    it.error = "重命名失败";
+                    try {
+                        ctl.send("FAIL " + it.index + " "
+                                + Fmt.escape(it.error));
+                    } catch (IOException ignored) { }
+                    return;
+                }
+                File side = sceneSidecar(part);
+                if (side.exists()) side.delete();
+                if (it.mtime > 0) dest.setLastModified(it.mtime);
+                it.verified = true;
+                listener.onItemDone(it);
+                ctl.send("DONE " + it.index);
+                double secs = (System.nanoTime() - fileT0) / 1e9;
+                AppLog.i("scene", "接收完成 " + it.name() + " · "
+                        + Fmt.bytes(it.size) + " · 用时 "
+                        + String.format("%.1f", secs) + "s");
+                report(total, false);
+            } catch (Exception e) {
+                it.error = e.getMessage();
+                try {
+                    ctl.send("FAIL " + it.index + " " + Fmt.escape(it.error));
+                } catch (IOException ignored) { }
+            }
+        }
+
+        /**
+         * One worker's reusable GET connection. Falls back to a fresh
+         * connection per chunk when the sender does not honour keep-alive
+         * (old peer: it shutdownOutput after the first chunk, so the
+         * second GET on the same socket fails and we retry once fresh,
+         * then stop asking for K).
+         */
+        private final class SceneWorkerConn {
+            private LineChannel ch;
+            private SocketChannel socket;
+            private boolean usedOnce;
+
+            void close() {
+                if (socket != null) {
+                    rangeSockets.remove(socket);
+                    stats.conns--;
+                }
+                if (ch != null) ch.close();
+                ch = null;
+                socket = null;
+                usedOnce = false;
+            }
+
+            void fetch(Item it, File part, long offset, long len, ByteBuffer bb)
+                    throws IOException {
+                try {
+                    fetchOnce(it, part, offset, len, bb);
+                } catch (IOException e) {
+                    if (!usedOnce) throw e;
+                    // Stale reused connection (peer closed after chunk 1):
+                    // retry this chunk once on a fresh connection and stop
+                    // requesting keep-alive for the rest of the session.
+                    AppLog.w("scene", "长连接不可用，回退每 chunk 建连: "
+                            + e.getMessage());
+                    sceneKeepAlive = Boolean.FALSE;
+                    if (sceneNote.isEmpty()) {
+                        sceneNote = "对方不支持长连接，已回退每 chunk 建连";
+                    }
+                    close();
+                    // Bytes may have partially landed; re-fetching the
+                    // whole chunk overwrites them positionally, but the
+                    // counters must not double-count. fetchOnce counts
+                    // only on success paths below via local tally.
+                    fetchOnce(it, part, offset, len, bb);
+                }
+            }
+
+            private void fetchOnce(Item it, File part, long offset, long len,
+                                   ByteBuffer bb) throws IOException {
+                boolean reuse = ch != null;
+                if (ch == null) {
+                    socket = LineChannel.connectChannel(host, port, 8000);
+                    rangeSockets.add(socket);
+                    socket.socket().setSoTimeout(30000);
+                    ch = new LineChannel(socket);
+                    stats.conns++;
+                }
+                // A peer that never advertised SCENE cannot honour K, so
+                // asking once per worker only buys a failed round-trip.
+                boolean askKeepAlive = peerScene
+                        && !Boolean.FALSE.equals(sceneKeepAlive);
+                long counted = 0;
+                RandomAccessFile raf = null;
+                FileChannel fc = null;
+                try {
+                    ch.send("GET " + it.index + " " + offset + " " + len + " "
+                            + (token == null ? "-" : token)
+                            + (askKeepAlive ? " K" : ""));
+                    String ok = ch.readRequired();
+                    if (!ok.startsWith("OK ")) {
+                        throw new IOException("服务端拒绝: " + ok);
+                    }
+                    long expect = Long.parseLong(ok.substring(3).trim());
+                    if (expect != len) {
+                        throw new IOException("服务端范围不符 " + expect + "/" + len);
+                    }
+                    raf = new RandomAccessFile(part, "rw");
+                    fc = raf.getChannel();
+                    long got = 0;
+                    long written = 0;
+                    while (got < expect && !cancelled.get()) {
+                        bb.clear();
+                        bb.limit((int) Math.min(bb.capacity(), expect - got));
+                        int r = ch.readRaw(bb);
+                        if (r < 0) break;
+                        if (r == 0) continue;
+                        bb.flip();
+                        while (bb.hasRemaining()) {
+                            written += fc.write(bb, offset + written);
+                        }
+                        got += r;
+                    }
+                    if (got != expect) {
+                        throw new IOException("字节数不足 " + got + "/" + expect);
+                    }
+                    counted = got;
+                    it.done.addAndGet(counted);
+                    stats.add(counted);
+                    stats.currentDone.addAndGet(counted);
+                    if (reuse) sceneKeepAlive = Boolean.TRUE;
+                    usedOnce = true;
+                    if (!askKeepAlive) close();
+                } catch (IOException e) {
+                    boolean wasReuse = reuse;
+                    close();
+                    if (wasReuse) usedOnce = true; // signal fetch() to retry
+                    throw e;
+                } finally {
+                    closeQuietly(fc);
+                    closeQuietly(raf);
+                }
+            }
+        }
+
         private void pullAll(LineChannel ctl) throws IOException {
             long total = total();
             for (Item it : items) {
                 if (cancelled.get()) return;
+                if (sceneSkip.contains(it.index)) continue;
                 File dest = verifier == null ? checkedDest(it.rel)
                         : new File(saveDir, safeRel(it.rel));
                 if (it.size == 0) {
@@ -1426,12 +2201,18 @@ public final class TransferEngine {
                         continue;
                     }
                 }
+                if (sceneMode && verifier == null) {
+                    pullSceneFile(it, dest, ctl, total);
+                    continue;
+                }
                 File part = new File(dest.getAbsolutePath() + ".part");
                 File parent = dest.getParentFile();
                 if (verifier == null) {
                     if (parent != null && !parent.isDirectory() && !parent.mkdirs())
                         throw new IOException("无法创建目录 " + parent);
                     if (part.exists() && !part.delete()) throw new IOException("无法清理旧分片 " + part.getName());
+                    File staleSidecar = new File(part.getAbsolutePath() + ".bitmap");
+                    if (staleSidecar.exists()) staleSidecar.delete();
                 }
 
                 stats.currentFile = it.name();
@@ -1602,6 +2383,7 @@ public final class TransferEngine {
                 long written = 0;
                 while (got < expect && !cancelled.get()) {
                     bb.clear();
+                    bb.limit((int) Math.min(bb.capacity(), expect - got));
                     int r = ch.readRaw(bb);
                     if (r < 0) break;
                     if (r == 0) continue;

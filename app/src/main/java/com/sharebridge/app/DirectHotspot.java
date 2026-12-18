@@ -96,6 +96,10 @@ public final class DirectHotspot {
         /** Whether the running SSID/passphrase are the user's custom values. */
         public volatile boolean customName;
         public volatile boolean customPass;
+        /** Scene mode: bandwidth/channel attempt outcome, shown verbatim. */
+        public volatile String sceneNote;
+        /** Scene mode: requested channel frequency MHz, 0 = none requested. */
+        public volatile int requestedFreqMhz;
 
         private final PrivShell shell;
         private WifiManager.LocalOnlyHotspotReservation reservation;
@@ -272,6 +276,186 @@ public final class DirectHotspot {
             }
             AppLog.e("direct", "热点开启失败: " + msg);
             throw new Exception(msg);
+        }
+    }
+
+
+    // ------------------------------------------------- sender: Scene test
+
+    /**
+     * Scene-test sender hotspot: Direct + 5GHz + WPA2 with the bandwidth
+     * preference pushed as far as the platform honestly allows.
+     *
+     * <p>Privileged tiers first try the hidden SoftApConfiguration path
+     * (explicit channel + width) by reflection, then {@code cmd wifi}
+     * with {@code -b 5 -f <DFS freq>} channel requests, then the normal
+     * ladder. {@code cmd wifi} has no width knob, so even a successful
+     * DFS request leaves the actual width to the framework/driver; the
+     * session's {@code sceneNote} says exactly what happened instead of
+     * pretending the width was forced. Normal tier requests the 5GHz P2P
+     * group (existing behaviour) and likewise reports the limit.
+     * Blocking: call off-UI.
+     */
+    public static Session startSenderScene(Context ctx, PrivShell shell,
+                                           int bandwidthPref,
+                                           String ssid, String passphrase)
+            throws Exception {
+        int width = SceneTest.effectiveBandwidthMhz(bandwidthPref);
+        StringBuilder note = new StringBuilder();
+        if (shell != null) {
+            String softAp = tryHiddenSoftAp(ctx, ssid, passphrase, width);
+            if (softAp == null) {
+                String ip = waitHotspotIp(6000);
+                if (ip != null) {
+                    Session s = new Session(ssid, passphrase,
+                            Method.CMD_TETHERED,
+                            "隐藏 SoftApConfiguration · WPA2 · 5GHz · "
+                                    + width + "MHz", bandwidthPref, shell);
+                    s.ip = ip;
+                    s.customName = true;
+                    s.customPass = true;
+                    s.requestedFreqMhz = SceneTest.dfsFreqCandidates(bandwidthPref)[0];
+                    s.sceneNote = "已通过隐藏 SoftApConfiguration 下发信道 "
+                            + s.requestedFreqMhz + "MHz / 带宽 " + width
+                            + "MHz（实际生效以系统为准，报告会读实际链路）";
+                    AppLog.i("scene", "隐藏 SoftAp 热点已开启 · " + ip);
+                    return s;
+                }
+                softAp = "隐藏 SoftApConfiguration 调用未报错但热点接口未出现";
+                try { shell.exec(DirectConfig.stopCommand(false), 10); }
+                catch (Exception ignored) { }
+                try { shell.exec(DirectConfig.stopCommand(true), 10); }
+                catch (Exception ignored) { }
+            }
+            note.append("带宽真下发尝试：").append(softAp).append("；");
+            // cmd wifi channel-frequency requests, DFS first.
+            for (int freq : SceneTest.dfsFreqCandidates(bandwidthPref)) {
+                String cmd = "cmd wifi start-lohs " + PrivShell.quote(ssid)
+                        + " wpa2 " + PrivShell.quote(passphrase)
+                        + " -b 5 -f " + freq;
+                PrivShell.Result r;
+                try {
+                    r = shell.exec(cmd, 20);
+                } catch (Exception e) {
+                    continue;
+                }
+                if (!DirectConfig.startLooksSuccessful(r.exit, r.stdout)) {
+                    try { shell.exec(DirectConfig.stopCommand(true), 10); }
+                    catch (Exception ignored) { }
+                    continue;
+                }
+                String ip = waitHotspotIp(5000);
+                if (ip == null) {
+                    try { shell.exec(DirectConfig.stopCommand(true), 10); }
+                    catch (Exception ignored) { }
+                    continue;
+                }
+                Session s = new Session(ssid, passphrase,
+                        Method.CMD_LOCAL_ONLY,
+                        "本地热点 · WPA2 · 5GHz · 请求信道 " + freq + "MHz",
+                        bandwidthPref, shell);
+                s.ip = ip;
+                s.customName = true;
+                s.customPass = true;
+                s.requestedFreqMhz = freq;
+                s.sceneNote = note + "已用 cmd wifi -b 5 -f " + freq
+                        + " 请求" + (SceneTest.isDfsFreq(freq) ? " DFS" : "")
+                        + "信道（ch" + SceneTest.channelOfFreq(freq)
+                        + "）；cmd wifi 无带宽参数，" + width
+                        + "MHz 宽度由系统/驱动决定，未假装已强制";
+                AppLog.i("scene", "Scene 热点已开启 · " + s.sceneNote);
+                return s;
+            }
+            note.append("DFS 信道请求未成功，回退普通特权阶梯（-b 5 · WPA2），"
+                    + "带宽由系统决定");
+            Session s = startSender(ctx, shell, SceneTest.BAND, bandwidthPref,
+                    SceneTest.WPA3, ssid, passphrase);
+            s.sceneNote = note.toString();
+            return s;
+        }
+        Session s = startSender(ctx, null, SceneTest.BAND, bandwidthPref,
+                SceneTest.WPA3, ssid, passphrase);
+        s.sceneNote = "普通档无法指定信道/带宽：已请求 5GHz Wi-Fi Direct 组，"
+                + "实际频段/带宽由系统决定（" + width + "MHz 仅为对标偏好）";
+        return s;
+    }
+
+    /**
+     * Attempts the hidden SoftApConfiguration start (explicit DFS channel
+     * + channel width). Returns null when the call was accepted, else a
+     * short failure reason. Non-system apps are normally refused; that
+     * refusal is reported, not hidden.
+     */
+    private static String tryHiddenSoftAp(Context ctx, String ssid,
+                                          String passphrase, int widthMhz) {
+        try {
+            if (Build.VERSION.SDK_INT < 30) {
+                return "Android 11 以下无 SoftApConfiguration";
+            }
+            WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return "无 WifiManager";
+            Class<?> builderCls = Class.forName(
+                    "android.net.wifi.SoftApConfiguration$Builder");
+            Object builder = builderCls.getDeclaredConstructor().newInstance();
+            builderCls.getMethod("setSsid", String.class).invoke(builder, ssid);
+            // SECURITY_TYPE_WPA2_PSK = 1
+            builderCls.getMethod("setPassphrase", String.class, int.class)
+                    .invoke(builder, passphrase, 1);
+            // BAND_5GHZ = 2
+            try {
+                builderCls.getMethod("setBand", int.class).invoke(builder, 2);
+            } catch (Exception ignored) { }
+            int freq = SceneTest.dfsFreqCandidates(
+                    widthMhz == SceneTest.AUTO_BANDWIDTH_MHZ ? 0 : widthMhz)[0];
+            // CHANNEL_WIDTH_20/40/80/160MHZ = 0/1/2/3 in SoftApConfiguration.
+            int widthConst = widthMhz >= 160 ? 3 : widthMhz >= 80 ? 2
+                    : widthMhz >= 40 ? 1 : 0;
+            try {
+                builderCls.getMethod("setChannel", int.class, int.class)
+                        .invoke(builder, freq, widthConst);
+            } catch (Exception ignored) { }
+            Object config = builderCls.getMethod("build").invoke(builder);
+            // Hidden startTetheredHotspot(config, executor, callback).
+            java.lang.reflect.Method start = null;
+            for (java.lang.reflect.Method m : WifiManager.class.getDeclaredMethods()) {
+                if (m.getName().equals("startTetheredHotspot")
+                        && m.getParameterTypes().length >= 1
+                        && m.getParameterTypes()[0].getName()
+                                .endsWith("SoftApConfiguration")) {
+                    start = m;
+                    break;
+                }
+            }
+            if (start == null) return "系统无隐藏 startTetheredHotspot 入口";
+            start.setAccessible(true);
+            Class<?>[] types = start.getParameterTypes();
+            Object[] args = new Object[types.length];
+            args[0] = config;
+            for (int i = 1; i < types.length; i++) {
+                if (types[i] == java.util.concurrent.Executor.class) {
+                    args[i] = new java.util.concurrent.Executor() {
+                        @Override public void execute(Runnable r) { r.run(); }
+                    };
+                } else {
+                    args[i] = null;
+                }
+            }
+            start.invoke(wm, args);
+            return null;
+        } catch (Exception e) {
+            Throwable cause = e;
+            if (e instanceof java.lang.reflect.InvocationTargetException
+                    && ((java.lang.reflect.InvocationTargetException) e)
+                            .getTargetException() != null) {
+                cause = ((java.lang.reflect.InvocationTargetException) e)
+                        .getTargetException();
+            }
+            String msg = cause.getClass().getSimpleName()
+                    + (cause.getMessage() == null ? "" : ": " + cause.getMessage());
+            if (msg.length() > 120) msg = msg.substring(0, 120) + "…";
+            AppLog.w("scene", "隐藏 SoftApConfiguration 下发失败: " + msg);
+            return "隐藏 SoftApConfiguration 被系统拒绝（" + msg + "）";
         }
     }
 

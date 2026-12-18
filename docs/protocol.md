@@ -131,3 +131,30 @@ delete/rename. A Settings master switch （允许远程访问， default on) can
 refuse all remote commands. Transport is still plaintext TCP: anyone who
 can sniff the LAN can read the token and contents, so treat the network
 as trusted.
+
+
+## Scene test extensions (optional, capability-flagged)
+
+The 「Scene 测试」 section reuses protocol v2 unchanged for pairing and
+approval, and adds three opt-in extensions. A receiver advertises `S1`
+as a fifth `HELLO` field (`HELLO <tag> <device> <code> R1 S1`); only
+then may the sender emit a `SCENE 1 workers=8 chunk=<bytes>` line after
+`TOKEN` (before `DIRS`) and push `HASH <index> <sha256>` lines on the
+control channel as its parallel digester finishes each file, so the
+manifest is never blocked on hashing. Receivers without `S1` see the
+exact old byte stream; a Scene receiver talking to an older sender
+falls back to manifest hashes and per-chunk connections, and says so.
+
+- **Keep-alive GET**: a Scene receiver appends `K` to the range request
+  (`GET <index> <start> <len> <token> K`) and reuses the connection for
+  consecutive chunks, reading `OK <len>` + raw bytes per chunk. Senders
+  that do not honour it close after the first chunk; the receiver
+  retries that chunk once on a fresh connection and stops asking.
+- **Diff/resume reports**: the receiver may send `SKIP <index> <bytes>`
+  (identical file already present, followed by the usual `DONE`) and
+  `RESUMED <index> <bytes>` (bytes reused from a `.part` bitmap) on the
+  control channel. Older senders ignore unknown control lines.
+- Resume state is receiver-local: `<name>.part` plus a
+  `<name>.part.bitmap` sidecar (`SBSCENE1 <size> <chunk> <sha256|-> <hex>`)
+  in the destination directory. Normal-mode receives still delete any
+  stale `.part` up front, as before.

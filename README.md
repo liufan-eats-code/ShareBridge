@@ -107,6 +107,47 @@ receiver has no internet while joined to the hotspot.
   `ShareBridge-XXXX` or the custom SSID) from a killed process is
   detected on the send screen (privileged tiers) with a one-tap close.
 
+## Scene 测试 (experimental, Scene FastShare benchmark)
+
+A separate home-screen section that mirrors Scene FastShare's defaults
+so the two can be A/B-tested on real devices. It does not change the
+normal send/receive defaults, and a Scene session is mutually exclusive
+with a normal session. Pairing approval (protocol v2) and post-connection
+remote file access work exactly as usual.
+
+| Parameter | Scene value (default here) |
+|---|---|
+| Mode | Direct hotspot |
+| Band | 5GHz (privileged: `cmd wifi -b 5`; normal: P2P requests 5GHz) |
+| Bandwidth | Auto / 20 / 40 / 80 / 160MHz, pushed as far as the platform allows (below) |
+| Security | WPA2 |
+| Passphrase （暗号） | 4-10 chars, same on both ends; hotspot password derived/padded when under 8 chars, shown on screen |
+| Concurrency | 8 receiver workers pulling, long connections reused per chunk stream |
+| Data | No compression, direct write, preallocation, large buffers, no mid-transfer fsync |
+| Verification | Size + SHA-256, digested while receiving, compared at the end |
+| Diff | Only differences move: same name + size + SHA-256 is skipped |
+| Resume | `.part` chunk bitmap; reconnect fetches only missing chunks |
+| Destination | `Downloads/ShareBridge` |
+| Keep-alive | Foreground service + WakeLock + Wi-Fi low-latency lock; leaving the screen keeps transferring |
+
+Sending reuses the normal pending-send list; receiving joins the hotspot
+derived from the passphrase (SSID/password are deterministic, so both
+ends only need the 暗号）. Stages use Scene's copy (`starting_ap`
+「DFS 信道扫描中…」, verifying 「正在校验文件差异…」) with a 1-second
+refresh, and the result page reports total size, elapsed time,
+average/peak speed, cumulative-average speed at 10%/50%/90%, the actual
+band/channel/bandwidth when readable (stated as unreadable when not),
+workers, skipped/resumed bytes, and a one-tap copyable text report.
+
+Honest limits: `cmd wifi` has no channel-width knob. Privileged tiers
+first try the hidden `SoftApConfiguration` (explicit channel + width) by
+reflection, then `cmd wifi -b 5 -f <DFS freq>` channel requests; when
+either is refused the UI/report says the width fell back to the system
+instead of pretending it was forced. The normal tier cannot pick a
+channel/width at all (5GHz P2P request only). There is no root daemon:
+the foreground service + locks approximate Scene's execution
+environment, they do not equal it.
+
 ## AI assistant (optional, bring your own interface)
 
 A floating ball (draggable, edge-snapping, can be turned off in Settings)
