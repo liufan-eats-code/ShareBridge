@@ -87,6 +87,82 @@ public final class TransferEngine {
     }
     private static final int CHUNK = 4 << 20;
 
+    // ---- receive/write tuning (越传越慢 fix) ----
+    // Root cause on device: parallel workers random-wrote an unallocated
+    // sparse .part file and force()d after every range. Early bytes land in
+    // page cache at link speed; once dirty pages hit the writeback
+    // threshold the kernel throttles writers and speed falls off a cliff,
+    // with each worker's force() triggering its own writeback storm.
+    // Fix: preallocate the .part file, drop mid-transfer force() (one
+    // force before SHA verification; .part + SHA-256 is the crash guard),
+    // bigger socket windows (LineChannel) and direct buffers, and dynamic
+    // chunk scheduling so a slow worker cannot strand a huge static range.
+
+    /** Per-worker direct IO buffer; direct memory avoids a heap copy per read. */
+    public static int ioBufferBytes() { return 2 << 20; }
+
+    /** Dynamic chunk size for range scheduling, 4-32 MB. */
+    public static long chunkBytes(long fileSize, int workers) {
+        if (fileSize <= 0) return 4L << 20;
+        long target = fileSize / Math.max(1, workers) / 8;
+        return Math.max(4L << 20, Math.min(32L << 20, target));
+    }
+
+    /** Preallocation only pays off above a few MB. */
+    public static boolean shouldPreallocate(long fileSize) {
+        return fileSize >= (4L << 20);
+    }
+
+    /**
+     * Preallocates {@code size} bytes for {@code f} so parallel random
+     * writes do not pay block-allocation + fragmentation costs mid-transfer.
+     * Uses posix_fallocate via reflection (Android), falls back to extending
+     * the file length. Never throws: failure just means sparse writes.
+     * Returns true when real allocation succeeded.
+     */
+    public static boolean preallocate(File f, long size) {
+        if (size <= 0) return false;
+        // The size comes from the peer's RPUT/manifest line, so it is
+        // untrusted: allocating it up front would let a lying peer fill the
+        // disk before a single byte arrives. Only ever reserve space that is
+        // really free (and leave a margin so the rest of the system keeps
+        // working while the file lands).
+        File parent = f.getParentFile();
+        long usable = parent == null ? 0 : parent.getUsableSpace();
+        if (usable > 0 && size > usable - (usable / 16)) return false;
+        RandomAccessFile raf = null;
+        try {
+            raf = new RandomAccessFile(f, "rw");
+            try {
+                Class<?> os = Class.forName("android.system.Os");
+                java.lang.reflect.Method m = os.getMethod("posix_fallocate",
+                        java.io.FileDescriptor.class, long.class, long.class);
+                m.invoke(null, raf.getFD(), 0L, size);
+                return true;
+            } catch (Throwable ignored) {
+                // Host JVM / old Android / filesystem without fallocate.
+            }
+            if (raf.length() < size) raf.setLength(size);
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            closeQuietly(raf);
+        }
+    }
+
+    /** One durability flush for a finished .part file, before SHA check. */
+    static void forceOnce(File f) {
+        RandomAccessFile raf = null;
+        try {
+            raf = new RandomAccessFile(f, "rw");
+            raf.getChannel().force(false);
+        } catch (Exception ignored) {
+        } finally {
+            closeQuietly(raf);
+        }
+    }
+
     // ----------------------------------------------------------------- model
 
     public static final class Item {
@@ -861,12 +937,15 @@ public final class TransferEngine {
                         // for privileged files - dd feeds the socket directly.
                         InputStream in = src.openStreamRange(start, want);
                         try {
-                            byte[] buf = new byte[512 * 1024];
+                            byte[] buf = new byte[ioBufferBytes()];
                             while (pos < end && !cancelled.get()) {
                                 int n = in.read(buf, 0,
                                         (int) Math.min(buf.length, end - pos));
                                 if (n < 0) break;
                                 if (n == 0) continue;
+                                // Wrap, do not copy: a direct buffer here
+                                // would cost an extra 2 MB memcpy and 2 MB
+                                // of direct memory per range connection.
                                 ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
                                 while (bb.hasRemaining()) sc.write(bb);
                                 pos += n;
@@ -879,6 +958,10 @@ public final class TransferEngine {
                         try { sc.shutdownOutput(); } catch (IOException ignored) { }
                         return;
                     }
+                    // Reused by every fallback copy on this connection; a
+                    // fresh allocation per transferTo() short read would leak
+                    // direct memory under load.
+                    ByteBuffer copyBuf = null;
                     while (pos < end && !cancelled.get()) {
                         long n = Math.min(end - pos, CHUNK);
                         long moved;
@@ -890,7 +973,10 @@ public final class TransferEngine {
                         if (moved > 0) {
                             stats.sendfileBytes.addAndGet(moved);
                         } else {
-                            moved = userlandCopy(cached, pos, n, sc);
+                            if (copyBuf == null) {
+                                copyBuf = ByteBuffer.allocateDirect((int) Math.min(n, ioBufferBytes()));
+                            }
+                            moved = userlandCopy(cached, pos, n, sc, copyBuf);
                             if (moved <= 0) break;
                             stats.copyBytes.addAndGet(moved);
                         }
@@ -907,10 +993,12 @@ public final class TransferEngine {
         }
     }
 
-    private static long userlandCopy(FileChannel fc, long pos, long len, SocketChannel sc) throws IOException {
-        int cap = (int) Math.min(len, 256 * 1024);
+    private static long userlandCopy(FileChannel fc, long pos, long len, SocketChannel sc,
+                                     ByteBuffer bb) throws IOException {
+        int cap = (int) Math.min(len, bb.capacity());
         if (cap <= 0) return 0;
-        ByteBuffer bb = ByteBuffer.allocate(cap);
+        bb.clear();
+        bb.limit(cap);
         // Positional read: the cached FileChannel is shared by all range
         // workers, so fc.position()/read() would race between threads.
         int r = fc.read(bb, pos);
@@ -1352,21 +1440,39 @@ public final class TransferEngine {
                 stats.currentSize = it.size;
                 stats.currentDone.set(0);
 
-                long each = Math.max(1, (it.size + effectiveWorkers() - 1) / effectiveWorkers());
+                if (verifier == null && shouldPreallocate(it.size)) {
+                    boolean alloc = preallocate(part, it.size);
+                    AppLog.i("pull", "预分配 " + it.name() + " · " + Fmt.bytes(it.size)
+                            + (alloc ? " · fallocate" : " · 扩展长度"));
+                }
+                final long fileT0 = System.nanoTime();
+                final long fileBytes0 = stats.bytes.get();
+                AppLog.i("pull", "开始接收 " + it.name() + " · " + Fmt.bytes(it.size)
+                        + " · workers=" + effectiveWorkers());
                 int nWorkers = effectiveWorkers();
+                final long chunk = chunkBytes(it.size, nWorkers);
+                final AtomicLong nextOff = new AtomicLong(0);
                 final List<Thread> ts = new ArrayList<>();
                 final List<String> errs = new ArrayList<>();
                 for (int w = 0; w < nWorkers; w++) {
-                    final long from = (long) w * each;
-                    if (from >= it.size) break;
-                    final long to = Math.min(it.size, from + each);
                     final int wi = w;
                     Thread t = new Thread(new Runnable() {
                         @Override public void run() {
-                            try {
-                                fetchRange(it, part, from, to - from);
-                            } catch (Exception e) {
-                                synchronized (errs) { errs.add("连接" + (wi + 1) + ": " + e.getMessage()); }
+                            // One direct buffer per worker, reused by every
+                            // chunk. Dynamic scheduling opens a connection per
+                            // chunk, so allocating inside fetchRange() would
+                            // churn 2 MB per range on a large file.
+                            ByteBuffer io = ByteBuffer.allocateDirect(ioBufferBytes());
+                            while (!cancelled.get()) {
+                                long from = nextOff.getAndAdd(chunk);
+                                if (from >= it.size) return;
+                                long len = Math.min(chunk, it.size - from);
+                                try {
+                                    fetchRange(it, part, from, len, io);
+                                } catch (Exception e) {
+                                    synchronized (errs) { errs.add("连接" + (wi + 1) + ": " + e.getMessage()); }
+                                    return;
+                                }
                             }
                         }
                     }, "pull-" + it.index + "-" + w);
@@ -1375,11 +1481,21 @@ public final class TransferEngine {
                     t.start();
                 }
                 // Live progress: without this a multi-GB file shows nothing
-                // until it finishes, which looks exactly like a hang.
+                // until it finishes, which looks exactly like a hang. Also
+                // log a mid-transfer speed point so a slowdown curve is
+                // visible in exported logs.
                 final Thread reporter = new Thread(new Runnable() {
+                    private boolean midLogged;
                     @Override public void run() {
                         while (!Thread.currentThread().isInterrupted()) {
                             report(total, false);
+                            if (!midLogged && it.size >= (64L << 20)
+                                    && stats.currentDone.get() >= it.size / 2) {
+                                midLogged = true;
+                                double secs = (System.nanoTime() - fileT0) / 1e9;
+                                if (secs > 0) AppLog.i("pull", "接收中段 " + it.name()
+                                        + " · 50% · 平均 " + Fmt.speed(it.size / 2 / secs));
+                            }
                             try { Thread.sleep(250); } catch (InterruptedException e) { return; }
                         }
                     }
@@ -1408,6 +1524,22 @@ public final class TransferEngine {
                     ctl.send("DONE " + it.index);
                     report(total, true);
                     continue;
+                }
+                // Preallocation sized the .part up front, so its length says
+                // nothing about completeness; the byte counters do.
+                if (it.done.get() != it.size) {
+                    it.error = "字节数不足 " + it.done.get() + "/" + it.size;
+                    try { ctl.send("FAIL " + it.index + " " + Fmt.escape(it.error)); } catch (IOException ignored) { }
+                    continue;
+                }
+                // Single durability flush now that every range landed;
+                // per-range force() caused writeback storms (see tuning note).
+                forceOnce(part);
+                double fileSecs = (System.nanoTime() - fileT0) / 1e9;
+                if (fileSecs > 0 && it.size >= (4L << 20)) {
+                    AppLog.i("pull", "接收完成 " + it.name() + " · " + Fmt.bytes(it.size)
+                            + " · 平均 " + Fmt.speed(it.size / fileSecs)
+                            + " · 用时 " + String.format("%.1f", fileSecs) + "s");
                 }
                 listener.onState("verifying", "校验 " + it.name());
                 String got = Fmt.sha256(part, null);
@@ -1447,7 +1579,8 @@ public final class TransferEngine {
             return b.length() == 0 ? "unnamed" : b.toString();
         }
 
-        private void fetchRange(Item it, File part, long offset, long len) throws IOException {
+        private void fetchRange(Item it, File part, long offset, long len, ByteBuffer bb)
+                throws IOException {
             SocketChannel s = LineChannel.connectChannel(host, port, 8000);
             rangeSockets.add(s);
             s.socket().setSoTimeout(30000);
@@ -1464,7 +1597,7 @@ public final class TransferEngine {
                     raf = new RandomAccessFile(part, "rw");
                     fc = raf.getChannel();
                 }
-                ByteBuffer bb = ByteBuffer.allocate(1 << 20);
+                if (bb == null) bb = ByteBuffer.allocateDirect(ioBufferBytes());
                 long got = 0;
                 long written = 0;
                 while (got < expect && !cancelled.get()) {
@@ -1475,12 +1608,11 @@ public final class TransferEngine {
                     bb.flip();
                     if (verifier != null) {
                         // No disk: check the bytes against the generator in place.
-                        if (bb.hasArray()) {
-                            if (!verifier.check(offset + got, bb.array(),
-                                    bb.arrayOffset() + bb.position(), r)) {
-                                verifyFailed = true;
-                                throw new IOException("字节校验失败 @" + (offset + got));
-                            }
+                        byte[] copy = new byte[r];
+                        bb.duplicate().get(copy);
+                        if (!verifier.check(offset + got, copy, 0, r)) {
+                            verifyFailed = true;
+                            throw new IOException("字节校验失败 @" + (offset + got));
                         }
                         bb.position(bb.limit());
                     } else {
@@ -1493,7 +1625,8 @@ public final class TransferEngine {
                     stats.add(r);
                     stats.currentDone.addAndGet(r);
                 }
-                if (fc != null) fc.force(false);
+                // No per-range force(): one flush after all ranges land
+                // (pullAll), otherwise workers trigger writeback storms.
                 if (got != expect) throw new IOException("字节数不足 " + got + "/" + expect);
             } finally {
                 rangeSockets.remove(s);

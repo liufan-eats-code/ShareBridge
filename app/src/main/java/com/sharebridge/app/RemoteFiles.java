@@ -279,10 +279,17 @@ public final class RemoteFiles {
                 FileChannel fc = raf.getChannel();
                 long pos = offset;
                 long end = offset + want;
+                ByteBuffer bb = null;
                 while (pos < end) {
                     long n = fc.transferTo(pos, Math.min(end - pos, 4L << 20), sc);
                     if (n <= 0) {
-                        ByteBuffer bb = ByteBuffer.allocate(256 * 1024);
+                        // Allocated once per request, never inside the loop:
+                        // a transferTo() that keeps returning 0 would leak a
+                        // 2 MB direct buffer on every iteration.
+                        if (bb == null) {
+                            bb = ByteBuffer.allocateDirect(TransferEngine.ioBufferBytes());
+                        }
+                        bb.clear();
                         int r = fc.read(bb, pos);
                         if (r <= 0) break;
                         bb.flip();
@@ -363,7 +370,13 @@ public final class RemoteFiles {
         try {
             FileOutputStream out = new FileOutputStream(tmp);
             try {
-                ByteBuffer bb = ByteBuffer.allocate(512 * 1024);
+                // Allocate only after the stream is open: FileOutputStream
+                // truncates on open, so preallocating first would throw the
+                // blocks away and hand the upload a zero-length file anyway.
+                if (TransferEngine.shouldPreallocate(size)) {
+                    TransferEngine.preallocate(tmp, size);
+                }
+                ByteBuffer bb = ByteBuffer.allocateDirect(TransferEngine.ioBufferBytes());
                 while (got < size) {
                     bb.clear();
                     bb.limit((int) Math.min(bb.capacity(), size - got));
@@ -641,8 +654,12 @@ public final class RemoteFiles {
             if (entry.mtime > 0) dest.setLastModified(entry.mtime);
             return dest;
         }
+        if (TransferEngine.shouldPreallocate(entry.size)) {
+            TransferEngine.preallocate(part, entry.size);
+        }
         int workers = TransferEngine.autoWorkers(entry.size, 1);
-        long each = Math.max(1, (entry.size + workers - 1) / workers);
+        final long chunk = TransferEngine.chunkBytes(entry.size, workers);
+        final AtomicLong nextOff = new AtomicLong(0);
         final AtomicLong done = new AtomicLong();
         final List<String> errs = new ArrayList<>();
         final long t0 = System.nanoTime();
@@ -664,15 +681,22 @@ public final class RemoteFiles {
         }
         List<Thread> threads = new ArrayList<>();
         for (int w = 0; w < workers; w++) {
-            final long from = (long) w * each;
-            if (from >= entry.size) break;
-            final long len = Math.min(each, entry.size - from);
             Thread t = new Thread(new Runnable() {
                 @Override public void run() {
-                    try {
-                        fetchRange(peer, entry.path, part, from, len, done, cancelled);
-                    } catch (Exception e) {
-                        synchronized (errs) { errs.add(e.getMessage()); }
+                    // One direct buffer per worker, reused by every chunk: a
+                    // fresh 2 MB allocation per range connection hands the
+                    // collector ~100 MB of churn on a large file.
+                    ByteBuffer io = ByteBuffer.allocateDirect(TransferEngine.ioBufferBytes());
+                    while (cancelled == null || !cancelled.get()) {
+                        long from = nextOff.getAndAdd(chunk);
+                        if (from >= entry.size) return;
+                        long len = Math.min(chunk, entry.size - from);
+                        try {
+                            fetchRange(peer, entry.path, part, from, len, done, cancelled, io);
+                        } catch (Exception e) {
+                            synchronized (errs) { errs.add(e.getMessage()); }
+                            return;
+                        }
                     }
                 }
             }, "remote-dl-" + w);
@@ -688,9 +712,13 @@ public final class RemoteFiles {
             throw new IOException("已取消");
         }
         if (!errs.isEmpty()) throw new IOException(errs.get(0));
-        if (part.length() != entry.size) {
-            throw new IOException("字节数不足 " + part.length() + "/" + entry.size);
+        // Preallocation already gave the .part its target length, so length no
+        // longer proves a complete transfer: compare the bytes the range
+        // readers actually received.
+        if (done.get() != entry.size) {
+            throw new IOException("字节数不足 " + done.get() + "/" + entry.size);
         }
+        TransferEngine.forceOnce(part);
         if (!part.renameTo(dest)) throw new IOException("重命名失败");
         if (entry.mtime > 0) dest.setLastModified(entry.mtime);
         if (progress != null) progress.onProgress(entry.size, entry.size, 0);
@@ -700,7 +728,8 @@ public final class RemoteFiles {
     }
 
     private static void fetchRange(Peer peer, String path, File part, long offset,
-                                   long len, AtomicLong done, AtomicBoolean cancelled)
+                                   long len, AtomicLong done, AtomicBoolean cancelled,
+                                   ByteBuffer bb)
             throws IOException {
         LineChannel ch = connect(peer, 8000);
         RandomAccessFile raf = null;
@@ -713,7 +742,6 @@ public final class RemoteFiles {
             long expect = Long.parseLong(ok.split(" ")[1]);
             raf = new RandomAccessFile(part, "rw");
             FileChannel fc = raf.getChannel();
-            ByteBuffer bb = ByteBuffer.allocate(1 << 20);
             long got = 0;
             long written = 0;
             while (got < expect && (cancelled == null || !cancelled.get())) {
@@ -726,7 +754,7 @@ public final class RemoteFiles {
                 got += r;
                 done.addAndGet(r);
             }
-            fc.force(false);
+            // No per-range force(); download() flushes once at the end.
             if (got != expect) throw new IOException("字节数不足 " + got + "/" + expect);
         } finally {
             if (raf != null) raf.close();

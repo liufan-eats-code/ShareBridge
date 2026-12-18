@@ -46,6 +46,8 @@ public final class LineChannel implements Closeable {
     public LineChannel(SocketChannel channel) throws IOException {
         this.channel = channel;
         channel.socket().setTcpNoDelay(true);
+        try { channel.socket().setSendBufferSize(2 * 1024 * 1024); } catch (Exception ignored) { }
+        try { channel.socket().setReceiveBufferSize(2 * 1024 * 1024); } catch (Exception ignored) { }
         in.limit(0);
     }
 
@@ -128,8 +130,11 @@ public final class LineChannel implements Closeable {
         try {
             ch.configureBlocking(true);
             ch.socket().setTcpNoDelay(true);
-            ch.socket().setReceiveBufferSize(512 * 1024);
-            ch.socket().setSendBufferSize(512 * 1024);
+            // 2 MB windows: with 512 KB the receiver's write stalls shrink the
+            // TCP window and throttle the sender on fast links. Set before
+            // connect so window scaling negotiates the larger size.
+            ch.socket().setReceiveBufferSize(2 * 1024 * 1024);
+            ch.socket().setSendBufferSize(2 * 1024 * 1024);
             ch.socket().connect(new InetSocketAddress(host, port), timeoutMs);
             return ch;
         } catch (IOException e) {

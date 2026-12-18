@@ -52,16 +52,47 @@ Root path or command.
 
 ## Next, roughly in priority order
 
-- **Resume**: chunk scheduling + bitmap sidecar, recover across restarts;
-  also improves load balancing between range workers.
+### P0 — transfer core
+
+- **Resume + task queue**: chunk scheduling + bitmap sidecar, recover
+  across restarts; multiple tasks queue up with pause / resume / cancel /
+  retry, and failed files re-send individually. Also improves load
+  balancing between range workers.
 - **Foreground service + notification**: transfers survive backgrounding,
   with progress and a cancel action.
-- **Encryption & identity**: TLS with self-signed certificate fingerprint
-  pairing (or Noise), so a sniffing LAN peer cannot read tokens/content
-  or impersonate a device.
-- **Conflict policy**: skip / overwrite / keep-both for existing files,
-  plus free-space pre-check before receiving.
-- **Root direct-read send**: a root helper serving ranges directly,
-  avoiding the staging copy for very large trees.
-- **Quick share**: clipboard/text/link, transfer history, QR pairing.
-- **CI**: GitHub Actions building the APK and running host tests.
+- **Conflict policy + space pre-check**: skip / overwrite / keep-both for
+  existing files, and verify free space before receiving.
+- **Crash recovery**: interrupted transfers resume or clean up `.part`
+  state deterministically after a process kill.
+
+### P1 — migration & sharing
+
+- **App migration pre-check**: before migrating, mark which apps move
+  cleanly and which will likely need re-login; signature and Android
+  version compatibility checks; post-migration comparison report.
+- **Complete phone-swap flow**: scan → inventory → pre-check → transfer
+  → migration report, as one guided sequence.
+- **System share-sheet integration**: ShareBridge appears in the system
+  share menu from gallery / file managers.
+- **Transfer history**: past transfers listed, re-send in one tap.
+- **Clipboard & text transfer**: quick text/link/clipboard exchange.
+
+### P2 — file management & multi-device
+
+- **Remote file management**: rename / move / copy on the peer,
+  duplicate-file detection, remote preview.
+- **Two-way folder sync**: keep a folder pair in sync both directions
+  with conflict handling.
+- **Multi-device center**: connect 3-5 devices at once, distribute from
+  one to many, manage all tasks in one place.
+- **Network performance monitor**: band, link rate and throughput shown
+  live during transfer.
+
+### P3 — platform & polish
+
+- **Cross-platform clients**: Windows first, then Linux/macOS, for
+  phone↔computer transfer.
+- **Low-battery / thermal protection**: pause or throttle transfers
+  when the device is hot or nearly out of battery.
+- **Accessibility** and **multi-language** UI.
+- **Real-device automated tests** for the core connect/transfer paths.
