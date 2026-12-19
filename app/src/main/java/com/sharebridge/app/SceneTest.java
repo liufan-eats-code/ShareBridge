@@ -184,6 +184,21 @@ public final class SceneTest {
      * both ends can compute; an 8-10 char 暗号 is used as-is. The derived
      * value is shown on screen, never silently substituted.
      */
+    /** Live hint under the 暗号 input: character count plus, once valid,
+     *  the derived hotspot name/password preview, so the user can see the
+     *  box they typed in is the one being read. */
+    public static String passphraseStatus(String pass) {
+        String p = pass == null ? "" : pass.trim();
+        String err = passphraseError(p);
+        if (err != null) return err;
+        return "已填 " + p.length() + " 个字符 · 热点名 " + ssidFor(p)
+                + " · 热点密码 " + hotspotPassword(p)
+                + (passwordWasDerived(p)
+                        ? "（暗号不足 8 位，已派生补齐，两端自动一致）"
+                        : "（暗号即热点密码）")
+                + " · 配对码即暗号";
+    }
+
     public static String hotspotPassword(String passphrase) {
         String p = passphrase == null ? "" : passphrase;
         if (p.length() >= 8) return p;

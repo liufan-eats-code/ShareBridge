@@ -151,7 +151,10 @@ app counts (installed / failed / restored / partial / skipped).
 
 Sending reuses the normal pending-send list; receiving joins the hotspot
 derived from the passphrase (SSID/password are deterministic, so both
-ends only need the 暗号）. Stages use Scene's copy (`starting_ap`
+ends only need the 暗号）. The 暗号 input sits at the top of both the
+send and receive cards (synced, persisted, with a live character count
+and derived hotspot preview); the receive card's SSID field is optional
+and normally left empty. Stages use Scene's copy (`starting_ap`
 「DFS 信道扫描中…」, verifying 「正在校验文件差异…」) with a 1-second
 refresh, and the result page reports total size, elapsed time,
 average/peak speed, cumulative-average speed at 10%/50%/90%, the actual

@@ -64,6 +64,20 @@ public final class SceneTestTest {
         ok(ssid.startsWith("DIRECT-"), "ssid DIRECT- prefixed");
         ok(ssid.length() <= 32, "ssid within limit");
         eqStr(ssid, SceneTest.ssidFor("ab12"), "ssid deterministic");
+        // Live status under the input: count + derived preview, so a
+        // filled box never reads as 0 characters.
+        ok(SceneTest.passphraseStatus("").contains("当前 0 个"),
+                "status empty count");
+        ok(SceneTest.passphraseStatus("hhh").contains("当前 3 个"),
+                "status short count");
+        String status = SceneTest.passphraseStatus("hhhh");
+        ok(status.contains("已填 4 个字符"), "status valid count");
+        ok(status.contains(SceneTest.ssidFor("hhhh")),
+                "status shows derived ssid");
+        ok(status.contains(SceneTest.hotspotPassword("hhhh")),
+                "status shows derived password");
+        ok(SceneTest.passphraseStatus("  hhhh  ").contains("已填 4 个字符"),
+                "status trims");
         ok(!ssid.equals(SceneTest.ssidFor("zz99")), "ssid depends on passphrase");
 
         // Diff decisions: only size+hash may skip.

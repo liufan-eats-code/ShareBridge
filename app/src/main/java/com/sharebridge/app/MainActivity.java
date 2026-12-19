@@ -1545,7 +1545,7 @@ public class MainActivity extends Activity {
         directRecvStatus = null;
         directSsidBox = null;
         directPassBox = null;
-        scenePassBox = null;
+        scenePassBoxes.clear();
         sceneSsidBox = null;
         appListView = null;
         appBarText = null;
@@ -8410,7 +8410,13 @@ public class MainActivity extends Activity {
     private int sceneAppCount;
     private final java.util.Set<String> sceneAppSkippedPkgs =
             new java.util.LinkedHashSet<>();
-    private EditText scenePassBox;
+    /** Passphrase inputs shown in both the send and receive cards; kept
+     *  in sync so whichever card the user is looking at has the 暗号 box
+     *  right there (previously it sat in a separate card far above the
+     *  receive card, and users typed the 暗号 into the 热点名 box). */
+    private final java.util.List<EditText> scenePassBoxes =
+            new java.util.ArrayList<>();
+    private boolean scenePassSyncing;
     private EditText sceneSsidBox;
 
     private boolean sceneMutexBlocked() {
@@ -8428,7 +8434,7 @@ public class MainActivity extends Activity {
     private void showSceneTest() {
         screen = "scene";
         clear();
-        scenePassBox = null;
+        scenePassBoxes.clear();
         sceneSsidBox = null;
         LinearLayout v = Ui.column(this);
         v.addView(header("Scene 测试 · 实验/对标", this::showHome));
@@ -8482,48 +8488,12 @@ public class MainActivity extends Activity {
         }
         v.addView(params);
 
-        // 暗号 + 带宽：两方向共用。
+        // 带宽：发送方向用。暗号输入在发送/接收两卡顶部各一份并同步，
+        // 避免用户在接收卡只看到热点名框、把暗号填错框。
         v.addView(Ui.spacer(this, 16));
         LinearLayout cfg = Ui.card(this);
-        cfg.addView(Ui.text(this, "暗号与带宽", 15, Theme.TEXT, Theme.display()));
+        cfg.addView(Ui.text(this, "带宽", 15, Theme.TEXT, Theme.display()));
         cfg.addView(Ui.spacer(this, 10));
-        cfg.addView(Ui.label(this, "暗号（4–10 字，两端相同）"));
-        cfg.addView(Ui.spacer(this, 8));
-        scenePassBox = directInput("如 ab12（两端填一样）", scenePassphrase, false);
-        cfg.addView(scenePassBox);
-        final TextView derived = Ui.text(this, "", 11, Theme.TEXT_MUTE, Theme.body());
-        cfg.addView(Ui.spacer(this, 6));
-        cfg.addView(derived);
-        final Runnable refreshDerived = new Runnable() {
-            @Override public void run() {
-                String pass = scenePassBox == null ? ""
-                        : scenePassBox.getText().toString().trim();
-                scenePassphrase = pass;
-                prefs.edit().putString("scene_passphrase", pass).apply();
-                String err = SceneTest.passphraseError(pass);
-                if (err != null) {
-                    derived.setText(err);
-                    derived.setTextColor(Theme.AMBER);
-                } else {
-                    derived.setTextColor(Theme.TEXT_MUTE);
-                    derived.setText("热点名 " + SceneTest.ssidFor(pass)
-                            + " · 热点密码 " + SceneTest.hotspotPassword(pass)
-                            + (SceneTest.passwordWasDerived(pass)
-                                    ? "（暗号不足 8 位，已派生补齐，两端自动一致）"
-                                    : "（暗号即热点密码）")
-                            + " · 配对码即暗号");
-                }
-            }
-        };
-        scenePassBox.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
-            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
-            @Override public void afterTextChanged(android.text.Editable e) {
-                refreshDerived.run();
-            }
-        });
-        refreshDerived.run();
-        cfg.addView(Ui.spacer(this, 14));
         cfg.addView(Ui.label(this, "带宽（Scene：Auto 默认，解析回退 80MHz）"));
         cfg.addView(Ui.spacer(this, 8));
         ChoiceRow bwRow = new ChoiceRow(this, SceneTest.BANDWIDTH_LABELS,
@@ -8550,7 +8520,9 @@ public class MainActivity extends Activity {
         v.addView(Ui.spacer(this, 16));
         LinearLayout sendCard = Ui.card(this);
         sendCard.addView(Ui.text(this, "Scene 发送", 15, Theme.TEXT, Theme.display()));
-        sendCard.addView(Ui.spacer(this, 8));
+        sendCard.addView(Ui.spacer(this, 12));
+        addScenePassphraseField(sendCard);
+        sendCard.addView(Ui.spacer(this, 12));
         long pickedTotal = 0;
         for (Source src : picked) pickedTotal += src.size();
         sendCard.addView(Ui.text(this,
@@ -8635,9 +8607,12 @@ public class MainActivity extends Activity {
                                 ? "；普通档安装需在系统安装器逐个确认。" : "。"),
                 12, Theme.TEXT_DIM, Theme.body()));
         recvCard.addView(Ui.spacer(this, 12));
-        recvCard.addView(Ui.label(this, "热点名（留空按暗号派生；发送端回退系统热点时按其屏幕填）"));
+        addScenePassphraseField(recvCard);
+        recvCard.addView(Ui.spacer(this, 14));
+        recvCard.addView(Ui.label(this,
+                "热点名（可选，一般留空；仅发送端回退系统热点时按其屏幕填）"));
         recvCard.addView(Ui.spacer(this, 8));
-        sceneSsidBox = directInput("留空自动派生", "", false);
+        sceneSsidBox = directInput("一般留空，勿填暗号", "", false);
         recvCard.addView(sceneSsidBox);
         recvCard.addView(Ui.spacer(this, 12));
         TextView goRecv = Ui.button(this, "开始 Scene 接收（加入热点）",
@@ -8678,12 +8653,75 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** One synced 暗号 input + live status line, added at the top of both
+     *  the send and receive cards. Editing either updates the shared
+     *  value, persists it, mirrors into the other box and refreshes the
+     *  character count / derived hotspot preview. */
+    private void addScenePassphraseField(LinearLayout card) {
+        card.addView(Ui.label(this, "暗号（两端相同，4–10 字，发送/接收共用）"));
+        card.addView(Ui.spacer(this, 8));
+        final EditText box = directInput("如 ab12（两端填一样）",
+                scenePassphrase, false);
+        card.addView(box);
+        final TextView status = Ui.text(this, "", 11, Theme.TEXT_MUTE,
+                Theme.body());
+        card.addView(Ui.spacer(this, 6));
+        card.addView(status);
+        scenePassBoxes.add(box);
+        final Runnable refresh = new Runnable() {
+            @Override public void run() {
+                String pass = box.getText().toString().trim();
+                status.setText(SceneTest.passphraseStatus(pass));
+                status.setTextColor(SceneTest.passphraseError(pass) == null
+                        ? Theme.TEXT_MUTE : Theme.AMBER);
+            }
+        };
+        box.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) { }
+            @Override public void afterTextChanged(android.text.Editable e) {
+                if (scenePassSyncing) { refresh.run(); return; }
+                String pass = e.toString().trim();
+                scenePassphrase = pass;
+                prefs.edit().putString("scene_passphrase", pass).apply();
+                scenePassSyncing = true;
+                try {
+                    for (EditText other : scenePassBoxes) {
+                        if (other != box
+                                && !other.getText().toString().equals(e.toString())) {
+                            other.setText(e.toString());
+                            other.setSelection(other.getText().length());
+                        }
+                    }
+                } finally {
+                    // A throw here must not latch the guard on: that would
+                    // silently turn every later edit into a no-op mirror.
+                    scenePassSyncing = false;
+                }
+                refresh.run();
+            }
+        });
+        refresh.run();
+    }
+
     private String scenePassphraseOrToast() {
-        String pass = scenePassBox != null
-                ? scenePassBox.getText().toString().trim() : scenePassphrase;
+        String pass = scenePassphrase == null ? "" : scenePassphrase.trim();
+        for (EditText box : scenePassBoxes) {
+            String text = box.getText().toString().trim();
+            if (!text.isEmpty()) { pass = text; break; }
+        }
         String err = SceneTest.passphraseError(pass);
         if (err != null) {
-            toast(err);
+            // The exact confusion from the field: 暗号 typed into the
+            // optional 热点名 box while the 暗号 box stayed empty.
+            String ssid = sceneSsidBox == null ? ""
+                    : sceneSsidBox.getText().toString().trim();
+            if (pass.isEmpty() && !ssid.isEmpty()) {
+                toast("暗号为空：请填卡片上方的暗号框（热点名框一般留空，"
+                        + "不要把暗号填在那里）");
+            } else {
+                toast(err);
+            }
             return null;
         }
         scenePassphrase = pass;
